@@ -4,47 +4,16 @@
 //!
 //!   cargo run --release --example gpureg -- [netdev] [MiB]
 //!
-//! CUDA is reached through dlopen("libcuda.so.1"), so there is no build-time
-//! CUDA dependency. Cases:
+//! CUDA goes through the `cudarc` crate (libcuda is dlopened). Cases:
 //!   host          anonymous mmap (baseline, should always work)
 //!   numa-hbm      mmap + mbind to the GPU's NUMA node, ibv_reg_mr
 //!   cuda-reg      cuMemAlloc, ibv_reg_mr          (needs nvidia_peermem)
 //!   cuda-dmabuf   cuMemAlloc, ibv_reg_dmabuf_mr   (open driver, no peermem)
 //!   cuda-vmm-dmabuf  cuMemCreate/cuMemMap allocation, ibv_reg_dmabuf_mr
+use rxverbs::cuda::cudarc::driver::{CudaContext, DevicePtr, result as cu_result, sys};
+use rxverbs::cuda::{dmabuf_fd, err};
 use rxverbs::sys::*;
-use std::ffi::{c_int, c_void, CStr};
-
-type CuResult = c_int;
-struct Cuda {
-    alloc: unsafe extern "C" fn(*mut u64, usize) -> CuResult,
-    free: unsafe extern "C" fn(u64) -> CuResult,
-    dmabuf: unsafe extern "C" fn(*mut c_int, u64, usize, c_int, u64) -> CuResult,
-    memset: unsafe extern "C" fn(u64, u8, usize) -> CuResult,
-    sync: unsafe extern "C" fn() -> CuResult,
-    // VMM
-    gran: unsafe extern "C" fn(*mut usize, *const CuAllocProp, c_int) -> CuResult,
-    create: unsafe extern "C" fn(*mut u64, usize, *const CuAllocProp, u64) -> CuResult,
-    addr_reserve: unsafe extern "C" fn(*mut u64, usize, usize, u64, u64) -> CuResult,
-    map: unsafe extern "C" fn(u64, usize, usize, u64, u64) -> CuResult,
-    set_access: unsafe extern "C" fn(u64, usize, *const CuAccessDesc, usize) -> CuResult,
-}
-#[repr(C)]
-struct CuAllocProp { // CUmemAllocationProp
-    type_: c_int, req_handle_type: c_int, loc_type: c_int, loc_id: c_int,
-    win32: *mut c_void, compression_type: u8, gpu_direct_rdma: u8, usage: u16, reserved: [u8; 4],
-}
-#[repr(C)]
-struct CuAccessDesc { loc_type: c_int, loc_id: c_int, flags: c_int }
-
-unsafe fn sym<T: Copy>(h: *mut c_void, name: &CStr) -> T {
-    let p = unsafe { libc::dlsym(h, name.as_ptr()) };
-    assert!(!p.is_null(), "missing {name:?}");
-    unsafe { std::mem::transmute_copy(&p) }
-}
-
-fn ok(what: &str, r: CuResult) -> Result<(), String> {
-    if r == 0 { Ok(()) } else { Err(format!("{what}: CUresult {r}")) }
-}
+use std::ffi::{CStr, c_int, c_void};
 
 fn report(case: &str, r: Result<String, String>) {
     match r {
@@ -109,29 +78,14 @@ fn main() {
         })());
 
         // CUDA
-        let h = libc::dlopen(c"libcuda.so.1".as_ptr(), libc::RTLD_NOW);
-        if h.is_null() { println!("no libcuda.so.1; skipping CUDA cases"); return; }
-        let init: unsafe extern "C" fn(u32) -> CuResult = sym(h, c"cuInit");
-        let dev_get: unsafe extern "C" fn(*mut c_int, c_int) -> CuResult = sym(h, c"cuDeviceGet");
-        let ctx_retain: unsafe extern "C" fn(*mut *mut c_void, c_int) -> CuResult = sym(h, c"cuDevicePrimaryCtxRetain");
-        let ctx_set: unsafe extern "C" fn(*mut c_void) -> CuResult = sym(h, c"cuCtxSetCurrent");
-        let cu = Cuda {
-            alloc: sym(h, c"cuMemAlloc_v2"), free: sym(h, c"cuMemFree_v2"),
-            dmabuf: sym(h, c"cuMemGetHandleForAddressRange"),
-            memset: sym(h, c"cuMemsetD8_v2"), sync: sym(h, c"cuCtxSynchronize"),
-            gran: sym(h, c"cuMemGetAllocationGranularity"), create: sym(h, c"cuMemCreate"),
-            addr_reserve: sym(h, c"cuMemAddressReserve"), map: sym(h, c"cuMemMap"),
-            set_access: sym(h, c"cuMemSetAccess"),
+        let cctx = match CudaContext::new(0) {
+            Ok(c) => c,
+            Err(e) => { println!("CUDA unavailable ({e}); skipping CUDA cases"); return; }
         };
-        ok("cuInit", init(0)).unwrap();
-        let mut d = 0; ok("cuDeviceGet", dev_get(&mut d, 0)).unwrap();
-        let mut c = std::ptr::null_mut(); ok("ctx", ctx_retain(&mut c, d)).unwrap();
-        ok("setctx", ctx_set(c)).unwrap();
+        let stream = cctx.default_stream();
 
         let dmabuf_reg = |ptr: u64, len: usize| -> Result<String, String> {
-            let mut fd = -1;
-            // CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD = 1
-            ok("cuMemGetHandleForAddressRange", (cu.dmabuf)(&mut fd, ptr, len, 1, 0))?;
+            let fd = dmabuf_fd(ptr, len).map_err(|e| e.to_string())?;
             let mr = ibv_reg_dmabuf_mr(pd, 0, len, ptr, fd, access);
             let r = if mr.is_null() { Err(mr_err("ibv_reg_dmabuf_mr")) } else {
                 let s = format!("fd {fd}, lkey {:#x}", (*mr).lkey); ibv_dereg_mr(mr); Ok(s) };
@@ -140,30 +94,53 @@ fn main() {
         };
 
         report("cuda-reg", (|| {
-            let mut p = 0u64; ok("cuMemAlloc", (cu.alloc)(&mut p, len))?;
-            ok("memset", (cu.memset)(p, 0, len))?; ok("sync", (cu.sync)())?;
+            let buf = stream.alloc_zeros::<u8>(len).map_err(|e| err(e).to_string())?;
+            let (p, g) = buf.device_ptr(&stream);
             let mr = ibv_reg_mr(pd, p as *mut c_void, len, access);
-            let r = if mr.is_null() { Err(mr_err("ibv_reg_mr (is nvidia_peermem loaded?)")) } else {
-                let s = format!("devptr {p:#x}, lkey {:#x}", (*mr).lkey); ibv_dereg_mr(mr); Ok(s) };
-            (cu.free)(p); r
+            drop(g);
+            if mr.is_null() { Err(mr_err("ibv_reg_mr (is nvidia_peermem loaded?)")) } else {
+                let s = format!("devptr {p:#x}, lkey {:#x}", (*mr).lkey); ibv_dereg_mr(mr); Ok(s) }
         })());
 
         report("cuda-dmabuf", (|| {
-            let mut p = 0u64; ok("cuMemAlloc", (cu.alloc)(&mut p, len))?;
+            // stream-ordered allocation from cudarc's safe API (the ring uses plain
+            // cuMemAlloc instead: see map_memory)
+            let buf = stream.alloc_zeros::<u8>(len).map_err(|e| err(e).to_string())?;
+            let (p, g) = buf.device_ptr(&stream);
             let r = dmabuf_reg(p, len);
-            (cu.free)(p); r
+            drop(g);
+            r
+        })());
+
+        report("cuda-sync-dmabuf", (|| {
+            // plain cuMemAlloc
+            let p = cu_result::malloc_sync(len).map_err(|e| err(e).to_string())?;
+            let r = dmabuf_reg(p, len);
+            cu_result::free_sync(p).map_err(|e| err(e).to_string())?;
+            r
         })());
 
         report("cuda-vmm-dmabuf", (|| {
-            let prop = CuAllocProp { type_: 1 /*PINNED*/, req_handle_type: 1 /*POSIX_FD*/, loc_type: 1 /*DEVICE*/,
-                loc_id: d, win32: std::ptr::null_mut(), compression_type: 0, gpu_direct_rdma: 1, usage: 0, reserved: [0; 4] };
-            let mut g = 0; ok("granularity", (cu.gran)(&mut g, &prop, 0))?;
+            let ck = |what: &str, r: sys::CUresult| if r == sys::CUresult::CUDA_SUCCESS { Ok(()) } else { Err(format!("{what}: {r:?}")) };
+            let mut prop: sys::CUmemAllocationProp = std::mem::zeroed();
+            prop.type_ = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+            prop.requestedHandleTypes = sys::CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+            prop.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+            prop.location.id = 0;
+            prop.allocFlags.gpuDirectRDMACapable = 1;
+            let mut g = 0usize;
+            ck("granularity", sys::cuMemGetAllocationGranularity(&mut g, &prop, sys::CUmemAllocationGranularity_flags::CU_MEM_ALLOC_GRANULARITY_MINIMUM))?;
             let sz = len.div_ceil(g) * g;
-            let mut hdl = 0u64; ok("cuMemCreate", (cu.create)(&mut hdl, sz, &prop, 0))?;
-            let mut va = 0u64; ok("reserve", (cu.addr_reserve)(&mut va, sz, 0, 0, 0))?;
-            ok("cuMemMap", (cu.map)(va, sz, 0, hdl, 0))?;
-            let acc = CuAccessDesc { loc_type: 1, loc_id: d, flags: 3 };
-            ok("set_access", (cu.set_access)(va, sz, &acc, 1))?;
+            let mut hdl = 0u64;
+            ck("cuMemCreate", sys::cuMemCreate(&mut hdl, sz, &prop, 0))?;
+            let mut va = 0u64;
+            ck("reserve", sys::cuMemAddressReserve(&mut va, sz, 0, 0, 0))?;
+            ck("cuMemMap", sys::cuMemMap(va, sz, 0, hdl, 0))?;
+            let mut acc: sys::CUmemAccessDesc = std::mem::zeroed();
+            acc.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+            acc.location.id = 0;
+            acc.flags = sys::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            ck("set_access", sys::cuMemSetAccess(va, sz, &acc, 1))?;
             dmabuf_reg(va, sz)
         })());
     }

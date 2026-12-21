@@ -19,6 +19,8 @@ use std::ffi::CStr;
 use std::io;
 use std::ptr::{self, null_mut};
 
+use crate::cuda::cudarc::driver::{CudaContext, result as cu_result};
+use std::sync::Arc;
 use rdma_mummy_sys::*;
 use rxring::SlotSource;
 use rxring::header::{
@@ -148,6 +150,8 @@ pub struct RdmaRing {
     payload_mr: *mut ibv_mr,
     header_mr: *mut ibv_mr,
 
+    /// With `payload_cuda`: the context owning the GPU allocation at `payload_base`
+    cuda_ctx: Option<Arc<CudaContext>>,
     payload_base: *mut u8,
     payload_map_len: usize,
     payload_fd: i32,
@@ -186,6 +190,7 @@ impl RdmaRing {
             flow: null_mut(),
             payload_mr: null_mut(),
             header_mr: null_mut(),
+            cuda_ctx: None,
             payload_base: null_mut(),
             payload_map_len: 0,
             payload_fd: -1,
@@ -250,14 +255,19 @@ impl RdmaRing {
         let rw = libc::PROT_READ | libc::PROT_WRITE;
         unsafe {
             if self.payload_cuda {
-                let cu = crate::cuda::cuda()?;
-                cu.set_current()?;
+                use crate::cuda::err;
+                let ctx = CudaContext::new(0).map_err(err)?;
+                ctx.bind_to_thread().map_err(err)?;
                 self.payload_map_len = ring_bytes;
-                let dptr = cu.alloc(ring_bytes)?;
+                // Plain cuMemAlloc, not cudarc's stream-ordered `CudaSlice`: with
+                // a CudaSlice, dma-buf export failed (CUDA_ERROR_INVALID_VALUE)
+                // when 9 threads each created a 16 MiB ring. Cause not found
+                // (the same size exports fine from one thread in gpureg).
+                let dptr = cu_result::malloc_sync(ring_bytes).map_err(err)?;
                 self.payload_base = dptr as *mut u8;
+                self.cuda_ctx = Some(ctx);
                 // Sentinel, so a slot the NIC never wrote cannot match the pattern
-                cu.memset8(dptr, 0xEE, ring_bytes)?;
-                cu.sync()?;
+                cu_result::memset_d8_sync(dptr, 0xEE, ring_bytes).map_err(err)?;
             } else if self.mirrored {
                 // One memfd mapped at two adjacent addresses: slot s and slot
                 // s + slots are the same memory.
@@ -344,8 +354,7 @@ impl RdmaRing {
                 // iova is the device pointer, which is also what the receive
                 // work requests use as the buffer address. The MR keeps its
                 // own reference to the dma-buf, so the fd can be closed.
-                let cu = crate::cuda::cuda()?;
-                let fd = cu.dmabuf_fd(self.payload_base as u64, self.payload_map_len)?;
+                let fd = crate::cuda::dmabuf_fd(self.payload_base as u64, self.payload_map_len)?;
                 let mr = ibv_reg_dmabuf_mr(self.pd, 0, self.payload_map_len, self.payload_base as u64, fd, access);
                 libc::close(fd);
                 mr
@@ -633,11 +642,13 @@ impl Drop for RdmaRing {
             if !self.ctx.is_null() {
                 ibv_close_device(self.ctx);
             }
-            if self.payload_cuda {
-                if !self.payload_base.is_null() && let Ok(cu) = crate::cuda::cuda() {
-                    cu.free(self.payload_base as u64);
+            if let Some(ctx) = self.cuda_ctx.take() {
+                // regions are deregistered above, so the memory can go
+                if ctx.bind_to_thread().is_ok() {
+                    let _ = cu_result::free_sync(self.payload_base as u64);
                 }
-            } else if !self.payload_base.is_null() {
+            }
+            if !self.payload_cuda && !self.payload_base.is_null() {
                 libc::munmap(self.payload_base.cast(), self.payload_map_len);
             }
             if !self.header_base.is_null() {

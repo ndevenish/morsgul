@@ -115,6 +115,12 @@ does not work (below).
   just give an ordinary host ring. (An earlier version of this README claimed
   otherwise, on the strength of a node-1 free-memory drop that was not checked
   against the page placement.)
+- CUDA is reached through the `cudarc` crate (driver API, dlopened; PTX
+  kernels from `kernels/bench.cu` built by `build.rs` with nvcc). `rxverbs/src/cuda.rs`
+  only adds the dma-buf export and pointer-type query, which cudarc has no safe
+  wrapper for. The ring uses `cuMemAlloc` (`result::malloc_sync`): dma-buf export
+  of a stream-ordered `CudaSlice` worked in `gpureg` but failed when 9 threads each
+  created a ring, cause not found.
 - `RdmaConfig::payload_cuda` (`gpu-bench recv --alloc cuda`): non-mirrored ring
   from `cuMemAlloc`, pre-filled with 0xEE, registered with `ibv_reg_dmabuf_mr`;
   headers stay in host memory. The CPU cannot read the payload
