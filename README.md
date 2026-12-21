@@ -16,9 +16,15 @@ and hardware results; this repo follows it.
   - `landing`: the `SlotSource` trait and the software `LandingRing`.
   - `assembler`: in-place / repair frame assembly.
   - `bin/model-probe`: same output as the C++ `model_probe`.
-- `rxverbs`: will hold the `RdmaRing`, on the `rdma-mummy-sys` bindings
-  (re-exported as `rxverbs::sys`). For now only `examples/smoke.rs`, which opens
-  a netdev's RDMA device, registers memory and polls a CQ (no root).
+- `rxverbs`: the hardware side, on raw `rdma-mummy-sys` verbs (re-exported as
+  `rxverbs::sys`), each call commented with what it does.
+  - `ring.rs`: `RdmaRing`, a port of `rdma_ring.cpp`: raw-packet queue pair,
+    2-entry scatter (90-byte header split, 128-byte header stride so the SLS
+    header is aligned), MAC + UDP-port flow rule, optional mirrored memfd ring.
+    Implements `SlotSource`, so the assembler runs on it unchanged.
+  - `bin/rx-probe`: same options and summary as the C++ `rx_probe`.
+  - `examples/smoke.rs`: opens a netdev's RDMA device, registers memory and
+    polls a CQ, without root.
 
 ## Differences from the C++ prototype
 
@@ -68,8 +74,30 @@ configurations (seeds, drop and swap rates, mirrored and plain rings).
   API as too large to maintain (issue #257, closed PR #258). PR #259, open,
   adds `ibv_create_flow`/`ibv_destroy_flow` to `ibverbs-sys`.
 
+## Hardware results (2026-12-21)
+
+Senders are the C++ `tx_probe` (`../rxproto/build/tx_probe`); MACs announced
+with `../rxproto/tools/announce_mac.py` first. `rx-probe` needs root.
+
+- **Correctness**: seeded lossy, reordered streams (`tx_probe --seed 7 --drop
+  0.01 --swap 0.02`, and seeds 11 and 3 with heavier loss/reordering on a
+  256-slot plain ring) give summaries identical to `model-probe`, with every
+  delivered frame verified byte for byte.
+- **Line rate**: two pairs, 9 streams each (ens3f1 -> ens3f0, enP6s1f1 ->
+  enP6s1f0), 40000 frames per stream: 99.7 Gb/s per port, 46.08 M packets,
+  720000 frames, all in place, 0 bytes copied, 0 lost, NIC `rx_discards_phy`
+  and `rx_out_of_buffer` 0, 3600 sampled frames verified. The C++ `rx_probe`
+  gives an identical summary on the same traffic.
+- CPU time does not distinguish the two: both busy-poll, so every receive
+  thread is at 100% (about 183 s user per 20 s run for 9 threads, either
+  language). Headroom needs a different measurement (rxproto PLAN step 2).
+- Kernel interface counters (`/proc/net/dev`, and tools like glances that read
+  them) do not see received traffic: steered packets go straight to the queue
+  pair. Use `ethtool -S IF` `rx_packets_phy`. The sender's TX does show,
+  because `tx_probe` sends through an `AF_PACKET` socket.
+
 ## Not done yet
 
-`RdmaRing` (raw QP, 2-entry scatter with a 128-byte header stride so the SLS
-header is aligned, MAC + UDP steering, mirrored memfd ring), `rx-probe`, and the
-comparison against C++ `rx_probe` at 200 Gb/s.
+- Headroom measurement (e.g. count empty polls, or `perf`), 36 streams, 400 Gb/s.
+- Acquisition start/end handling, re-sync on frame-number jumps, EPICS
+  parameters: as in rxproto's PLAN.
