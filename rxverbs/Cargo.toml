@@ -1,0 +1,9 @@
+[package]
+name = "rxverbs"
+description = "rdma-core raw-packet receive ring for rxring"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rxverbs-sys = { path = "../rxverbs-sys" }

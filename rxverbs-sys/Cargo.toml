@@ -1,0 +1,12 @@
+[package]
+name = "rxverbs-sys"
+description = "Raw bindings to the parts of rdma-core libibverbs that rxverbs uses"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+links = "ibverbs"
+
+[build-dependencies]
+bindgen = "0.72"
+cc = "1.2"
+pkg-config = "0.3"
