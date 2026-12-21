@@ -138,15 +138,20 @@ does not work (below).
   with 9 streams the receiver only keeps up with ~41 Gb/s (9.6 M of 23.04 M
   packets received), so the GPU has to wait on the link for every batch before
   the slots can be reposted.
-- **Unexplained, and probably a bug in this crate's harness:** with 2, 4 and 9
-  streams the GPU check of the *host* ring reports whole-packet mismatches (e.g.
-  161 of 711554 packets at 2 streams), while the CPU, checking every packet of the
-  same ring, finds none; `ld.global.cv` loads reduce but do not remove it. 1
-  stream shows none, and the CUDA ring shows none at any rate. The C++ port
-  (`../rxproto`, `gpu_bench recv --alloc host`) runs the same check on the same
-  hardware at 1, 4 and 9 streams and finds **0** bad words, so a hardware
-  coherence problem (my first guess) is not supported; the cause is something
-  Rust-specific that was not found.
+- **The host-ring mismatches were a bug in the first version of `gpu-bench`,
+  not the hardware.** That version copied each batch's packet numbers to the GPU
+  with a plain `cuMemcpyHtoD` (legacy default stream) and launched the verify
+  kernel on a non-blocking stream, so the kernel was not ordered after the copy
+  and could read the previous batch's packet numbers: whole-packet mismatches
+  (e.g. 161 of 711554 packets at 2 streams) while the CPU, checking the same
+  ring, found none. Reproduced on the old commit (bad words in 5 of 8 runs at 4
+  streams), and gone when only that copy was moved onto the kernel's stream (0 of
+  8). The cudarc version and the C++ port copy on the kernel's stream and never
+  showed it. It only appeared on the host ring because the GPU was slower there,
+  so the late copy lost the race. The earlier "stale GPU cache" guess was wrong.
+  The CUDA-ring results (0 bad words) were unaffected in practice, but were
+  taken with the unordered copy: re-run with the ordered copy after the cudarc
+  migration, still 0 bad.
 - **Kernel timing, no NIC** (`gpu-bench kernel`, stand-in correction kernel, not
   the real morgul one; 512 MiB of 512 KiB frames, host buffer pinned by NIC
   registration so the driver cannot migrate it; pedestal and output in HBM):
