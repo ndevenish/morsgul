@@ -259,10 +259,11 @@ impl RdmaRing {
                 let ctx = CudaContext::new(0).map_err(err)?;
                 ctx.bind_to_thread().map_err(err)?;
                 self.payload_map_len = ring_bytes;
-                // Plain cuMemAlloc, not cudarc's stream-ordered `CudaSlice`: with
-                // a CudaSlice, dma-buf export failed (CUDA_ERROR_INVALID_VALUE)
-                // when 9 threads each created a 16 MiB ring. Cause not found
-                // (the same size exports fine from one thread in gpureg).
+                // Plain cuMemAlloc, not cudarc's `CudaSlice`: that uses the
+                // stream-ordered pool (cuMemAllocAsync), which the CUDA docs do
+                // not list as a dma-buf source. Only pool allocations that start
+                // a physical chunk export; the others fail with
+                // CUDA_ERROR_INVALID_VALUE (see gpureg, "cuda-pool-dmabuf").
                 let dptr = cu_result::malloc_sync(ring_bytes).map_err(err)?;
                 self.payload_base = dptr as *mut u8;
                 self.cuda_ctx = Some(ctx);

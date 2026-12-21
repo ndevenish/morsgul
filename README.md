@@ -132,7 +132,7 @@ GPU memory, and is it worth it?
 | | |
 |---|---|
 | `RdmaConfig::payload_cuda` | non-mirrored payload ring from `cuMemAlloc`, pre-filled with 0xEE, registered as a dma-buf; headers stay in host memory. The CPU cannot read the payload: `payload_device_ptr(k)` is the device address, and the `SlotSource` payload accessors panic. |
-| `rxverbs/src/cuda.rs` | CUDA through the `cudarc` crate (driver API, dlopened, no build-time CUDA). This file only adds the dma-buf export and the pointer-type query, which `cudarc` has no safe wrapper for. |
+| `rxverbs/src/cuda.rs` | CUDA through the `cudarc` crate (driver API, dlopened, no build-time CUDA). This file only adds the dma-buf export and the pointer-type query, which `cudarc` has no safe wrapper for. The ring allocates with `cudarc::driver::result::malloc_sync` (plain `cuMemAlloc`), not a `CudaSlice` (see Registration). |
 | `rxverbs/kernels/bench.cu`, `build.rs` | PTX kernels built with `nvcc`: the pattern-verify kernel, a stand-in correction kernel, and morgul's `jungfrau_image_corrections`. |
 | `examples/gpureg.rs` | tries each way of registering GPU-resident memory. |
 | `gpu-bench recv` | receives real traffic (`tx_probe --fast` as sender) into a host or CUDA ring; checks every packet on the GPU (`--no-verify` to skip), samples packets on the CPU (`--sample N`), optionally runs the real kernel per frame (`--correct`). Needs root. |
@@ -148,8 +148,20 @@ GPU memory, and is it worth it?
 | mmap + `mbind` to node 1, `ibv_reg_mr` | OK, but see below |
 | `cuMemAlloc`, `ibv_reg_dmabuf_mr` | OK |
 | `cuMemCreate`/`cuMemMap`, `ibv_reg_dmabuf_mr` | OK |
-| `CudaSlice` (stream-ordered), `ibv_reg_dmabuf_mr` | OK from one thread; see "Open questions" |
+| `CudaSlice` (cudarc's stream-ordered pool), `ibv_reg_dmabuf_mr` | partial: the first allocation exports, others often fail with `CUDA_ERROR_INVALID_VALUE`; see below |
 | `cuMemAlloc`, `ibv_reg_mr` | FAIL (`EFAULT`): needs `nvidia_peermem`, whose build does not match DOCA-OFED's `ib_core` symbol versions; `dmabuf` makes it unnecessary |
+
+**Use `cuMemAlloc`, not cudarc's `CudaSlice`, for a ring.** The CUDA docs list only
+`cuMemAlloc` and `cuMemAddressReserve` + `cuMemMap` as sources for a dma-buf export
+(`cuMemGetHandleForAddressRange`); a `CudaSlice` comes from `cuMemAllocAsync` (the
+stream-ordered pool, `has_async_alloc` is true here), and only some of those export.
+Measured with several allocations held at once (`gpureg`, `cuda-pool-dmabuf`): under
+32 MiB only allocations that start on a 32 MiB boundary exported (16 MiB ones
+alternated OK, FAIL, OK, FAIL; 2 and 4 MiB ones failed after the first), while 32, 48
+and 64 MiB ones all exported; plain `cuMemAlloc` always did. It is not about threads:
+one thread fails the same way. The earlier "9 threads" failure was simply nine 16 MiB
+pool allocations, about half of which cannot export. Why a pool allocation at the start
+of a 32 MiB chunk works is not documented; that part is inferred from the pattern.
 
 `mbind` to node 1 leaves the pages on node 1 until registration, which pins them
 long-term and migrates them out of the HBM node (100% on node 0 afterwards, checked
@@ -254,9 +266,6 @@ more likely, not certain, and only one run each was made at 16384 and 32768.
 - **Host ring:** why the same configuration alternates between a clean run and a
   backlogged one, and why host-direct reads are about 120 GB/s on the first pass and
   about 20 GB/s on repeats. Both are reproducible and unexplained, and may be related.
-- **`CudaSlice` ring:** dma-buf export of a `cudarc` `CudaSlice` worked in `gpureg` but
-  failed (`CUDA_ERROR_INVALID_VALUE`) when 9 threads each created a 16 MiB ring. The
-  ring uses plain `cuMemAlloc` (`result::malloc_sync`) instead; the cause was not found.
 
 ### Caveats
 

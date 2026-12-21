@@ -8,7 +8,8 @@
 //!   host          anonymous mmap (baseline, should always work)
 //!   numa-hbm      mmap + mbind to the GPU's NUMA node, ibv_reg_mr
 //!   cuda-reg      cuMemAlloc, ibv_reg_mr          (needs nvidia_peermem)
-//!   cuda-dmabuf   cuMemAlloc, ibv_reg_dmabuf_mr   (open driver, no peermem)
+//!   cuda-pool-dmabuf   cudarc CudaSlice (cuMemAllocAsync), ibv_reg_dmabuf_mr, 4 held at once
+//!   cuda-sync-dmabuf   cuMemAlloc, ibv_reg_dmabuf_mr   (open driver, no peermem)
 //!   cuda-vmm-dmabuf  cuMemCreate/cuMemMap allocation, ibv_reg_dmabuf_mr
 use rxverbs::cuda::cudarc::driver::{CudaContext, DevicePtr, result as cu_result, sys};
 use rxverbs::cuda::{dmabuf_fd, err};
@@ -102,14 +103,22 @@ fn main() {
                 let s = format!("devptr {p:#x}, lkey {:#x}", (*mr).lkey); ibv_dereg_mr(mr); Ok(s) }
         })());
 
-        report("cuda-dmabuf", (|| {
-            // stream-ordered allocation from cudarc's safe API (the ring uses plain
-            // cuMemAlloc instead: see map_memory)
-            let buf = stream.alloc_zeros::<u8>(len).map_err(|e| err(e).to_string())?;
-            let (p, g) = buf.device_ptr(&stream);
-            let r = dmabuf_reg(p, len);
-            drop(g);
-            r
+        report("cuda-pool-dmabuf", (|| {
+            // cudarc's safe `CudaSlice` uses cuMemAllocAsync (stream-ordered pool).
+            // The CUDA docs only list cuMemAlloc and cuMemAddressReserve+cuMemMap as
+            // dma-buf sources, and in practice only some pool allocations export:
+            // try several allocations held at once.
+            let mut keep = Vec::new();
+            let mut results = Vec::new();
+            for _ in 0..4 {
+                let buf = stream.alloc_zeros::<u8>(len).map_err(|e| err(e).to_string())?;
+                let (p, g) = buf.device_ptr(&stream);
+                results.push(if dmabuf_reg(p, len).is_ok() { "OK" } else { "FAIL" });
+                drop(g);
+                keep.push(buf);
+            }
+            let line = format!("4 allocations held at once: {}", results.join(" "));
+            if results.contains(&"FAIL") { Err(line) } else { Ok(line) }
         })());
 
         report("cuda-sync-dmabuf", (|| {
