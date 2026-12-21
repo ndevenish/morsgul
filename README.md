@@ -225,13 +225,31 @@ Gb/s is 95 k frames/s.
   | ports | ring | received | lost (`out_of_buffer`) | frames in flight (max, per stream) |
   |---|---|---|---|---|
   | 1 (100 Gb/s) | HBM (`cuMemAlloc` + dma-buf) | 98.6 Gb/s, all 23.04 M | 0 | 1 |
-  | 1 (100 Gb/s) | host | 42 Gb/s, 9.8 M | 13.2 M | 32 (ring full), avg 20 ms from launch to release |
+  | 1 (100 Gb/s) | host | 42 Gb/s, 9.8 M (one run; see the host-ring sweep below, it varies) | 13.2 M | 32 (ring full), avg 20 ms from launch to release |
   | 2 (200 Gb/s) | HBM | 2 x 98.6 Gb/s, all packets | 0 on both | 6 and 9 |
 
   So at 200 Gb/s with the real kernel running on every frame the HBM ring loses
-  nothing, and the host ring does not hold even 100 Gb/s (with my verify kernel also
-  running it was worse, 38 Gb/s, 14.0 M lost). The host-ring run is limited by the
-  GPU reading the ring over the link, not by the NIC.
+  nothing. The host ring lost packets in most runs, but not reproducibly: see below.
+- **Host ring: erratic, and not simply a matter of depth.** One port, 9 streams, real
+  kernel, `--no-verify`, packets lost out of 23.04 M, one entry per run:
+
+  | slots (frames) per stream | lost |
+  |---|---|
+  | 2048 (32) | 13.2 M, 13.1 M, 8.4 M, 5.5 M |
+  | 4096 (64) | 0, 4.2 M, 4.5 M |
+  | 8192 (128) | 6 k, 24 k, 2.2 M |
+  | 16384 (256) | 0 |
+  | 32768 (512) | 0 |
+
+  When it loses packets the GPU is backlogged (launch-to-release averages 7-20 ms
+  and the ring fills); in the clean runs it averages about 20 us. A deeper ring makes
+  a clean run more likely but does not guarantee one (4096 and 8192 slots were each
+  clean once and bad later), and only one run each was made at 16384 and 32768. I do
+  not know why the same configuration alternates between the two modes. My earlier
+  statement that the host-ring loss was the GPU being limited by reading over the
+  link was a guess from one run; the same warm-versus-cold gap seen in `gpu-bench
+  kernel` (host-direct reads at about 20 GB/s warm against 120 cold) may be related,
+  but that is also unexplained. The HBM ring had no losses in any run.
 - **Ring depth** (2 ports, 200 Gb/s, HBM ring, 9 streams each, 11.52 M packets per
   port): 16 frames per ring lost nothing; 8 frames lost 995 packets on one port
   (0.009%); 4 frames lost 213 and 392; 2 frames lost about 4.0 M of 11.5 M per port.
