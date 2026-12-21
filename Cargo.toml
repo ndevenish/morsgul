@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["rxring"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[profile.release]
+debug = 1
+
+# The tests push hundreds of MB of pattern data through the model
+[profile.test]
+opt-level = 2
