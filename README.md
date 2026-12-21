@@ -59,6 +59,22 @@ headers (Ubuntu `libclang-common-18-dev`; without it bindgen fails with
 `model-probe` gives identical output to `../rxproto/build/model_probe` on 420
 configurations (seeds, drop and swap rates, mirrored and plain rings).
 
+### Running without root
+
+Creating the raw-packet queue pair needs only `CAP_NET_RAW`, which can be given to a
+binary as a file capability (`sudo setcap cap_net_raw+ep target/release/gpu-bench`; it
+must be repeated after each rebuild, and a plain `cp` drops it). Nothing else needed
+root on this host (`RLIMIT_MEMLOCK` is unlimited). `examples/capdrop.rs` checks that the
+capability can be dropped once the rings exist: each thread drops it with `capset` after
+creating its ring (an `AF_PACKET` socket then fails with `EPERM`), then keeps receiving
+and tears the ring down. Results (host and GPU rings, 1 thread and 9 threads at 99.5
+Gb/s): every packet received, teardown succeeded, and `rdma res show qp` showed no queue
+pairs left (2 visible while the rings existed, 0 after). Capabilities are per thread, so
+a drop in the main thread leaves worker threads' capability intact (also shown); each
+thread that creates a ring must drop its own. Dropping is not done inside `RdmaRing`,
+because a program may create more rings later. Only tested here with driver 580 and
+this mlx5 setup.
+
 ## Choice of bindings crate
 
 - **`rdma-mummy-sys`** (RDMA-Rust, in use): current bindgen; covers every
