@@ -176,8 +176,72 @@ does not work (below).
   scales with batch size. Unpinned host memory read repeatedly by the GPU was
   migrated to HBM by the driver within one run, which made "host" look as fast
   as HBM until the buffer was pinned.
-- Not done: the real morgul kernels, and timing the kernels while the NIC is
-  receiving at line rate on the same memory system.
+- **Stand-in kernel caveat:** the table above uses a made-up kernel. The section
+  below repeats it with morgul's real one.
+
+### With morgul's real correction kernel
+
+`rxverbs/kernels/bench.cu` now contains `jungfrau_image_corrections` copied from
+`../morgul/cuda/kernels.cu` (morgul commit `1d6ce35`; body unchanged, types reduced
+to what it needs, built with `--expt-relaxed-constexpr -std=c++20` like morgul).
+It is what `DataStreamHandler::process_frame` launches per frame in live mode, with
+the same launch shape: grid 32x8, block 32x32, one frame (one 1024x256 half module,
+512 KiB = 64 packets) per launch. Gain (double) and pedestal (float) maps are
+synthetic. Not included: bitshuffle, the copy back to the host and LZ4. For scale, a
+100 Gb/s port is about 23.5 k frames/s (1.5 M packets/s), so 200 Gb/s is 47 k and 400
+Gb/s is 95 k frames/s.
+
+- **Kernel copy is correct:** `gpu-bench kernel` compares the GPU output of the
+  first and last frame against a CPU implementation of the same formula, for every
+  memory and access variant: all match.
+- **`gpu-bench kernel --gpu-streams N`** (one frame per launch, frames spread over N
+  streams, 512 MiB of frames; input GB/s):
+
+  | streams | memory | access | cold | warm | frames/s (warm) | latency per frame |
+  |---|---|---|---|---|---|---|
+  | 1 | host | direct | 66 | 21 | 39 k | 13.7 us |
+  | 1 | host | copy then kernel | 27 | 27 | 52 k | 20.0 us |
+  | 1 | CUDA | direct | 91 | 92 | 175 k | 11.0 us |
+  | 9 | host | direct | 119 | 21 | 40 k | 14.4 us |
+  | 9 | host | copy then kernel | 45 | 45 | 87 k | 20.4 us |
+  | 9 | CUDA | direct | 164 | 166 | 316 k | 11.2 us |
+  | 18 | CUDA | direct | 164 | 164 | 314 k | 11.2 us |
+
+  The real kernel is much slower than my stand-in (2-byte loads, float/double map
+  reads, one frame per launch): about 165 GB/s on HBM against 935. On the host ring
+  it is 2-8x slower than HBM depending on the pass, and the warm host-direct rate
+  (about 40 k frames/s) is only just above what a 200 Gb/s detector needs, while the
+  HBM figure (about 315 k) has 3x headroom even at 400 Gb/s. The cold-versus-warm gap
+  for host-direct reads is reproducible and still unexplained.
+- **`gpu-bench recv --correct --no-verify`** receives the real traffic, launches the
+  real kernel on every complete frame (64 consecutive slots) and reposts those slots
+  only when the kernel has finished (so the ring depth has to cover GPU latency).
+  `--no-verify` skips my per-packet pattern check; the CPU still samples 1 in 100
+  packets. Packet loss is the RDMA `out_of_buffer` counter
+  (`/sys/class/infiniband/mlx5_N/ports/1/hw_counters/out_of_buffer`); ethtool's
+  `rx_out_of_buffer` and `rx_discards_phy` stay 0 even when packets are being lost.
+  9 streams, 2048-slot (32-frame) rings, 23.04 M packets per port:
+
+  | ports | ring | received | lost (`out_of_buffer`) | frames in flight (max, per stream) |
+  |---|---|---|---|---|
+  | 1 (100 Gb/s) | HBM (`cuMemAlloc` + dma-buf) | 98.6 Gb/s, all 23.04 M | 0 | 1 |
+  | 1 (100 Gb/s) | host | 42 Gb/s, 9.8 M | 13.2 M | 32 (ring full), avg 20 ms from launch to release |
+  | 2 (200 Gb/s) | HBM | 2 x 98.6 Gb/s, all packets | 0 on both | 6 and 9 |
+
+  So at 200 Gb/s with the real kernel running on every frame the HBM ring loses
+  nothing, and the host ring does not hold even 100 Gb/s (with my verify kernel also
+  running it was worse, 38 Gb/s, 14.0 M lost). The host-ring run is limited by the
+  GPU reading the ring over the link, not by the NIC.
+- **Ring depth** (2 ports, 200 Gb/s, HBM ring, 9 streams each, 11.52 M packets per
+  port): 16 frames per ring lost nothing; 8 frames lost 995 packets on one port
+  (0.009%); 4 frames lost 213 and 392; 2 frames lost about 4.0 M of 11.5 M per port.
+  The default 2048 slots (32 frames) leaves a wide margin; 16 frames is about the
+  smallest that is clean here. This is with the kernel alone on the GPU: in the full
+  pipeline the other stages will lengthen the time slots are held.
+- **Caveats:** synthetic gains and pedestals; one process, 18 handlers, not 36;
+  senders (`tx_probe`) run on the same host and share its memory bandwidth; no
+  bitshuffle or LZ4 stages; 400 Gb/s not tested (this host has four 100G ports, so
+  two loopback pairs is the limit).
 
 ## Not done yet
 

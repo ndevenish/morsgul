@@ -1,6 +1,7 @@
 // Kernels for gpu-bench. Compiled to PTX by build.rs and loaded through the
 // CUDA driver API.
 #include <stdint.h>
+#include <array>
 
 #define GOLDEN 0x9E3779B97F4A7C15ull
 #define PAYLOAD_BYTES 8192
@@ -19,7 +20,40 @@ __device__ __forceinline__ uint64_t payload_word(uint64_t frame, uint32_t packet
     return mix64(key + i * GOLDEN);
 }
 
+// ---- Copied from ../morgul/cuda/kernels.cu (morgul commit 1d6ce35), the kernel
+// DataStreamHandler::process_frame launches for each half module in live mode.
+// Body unchanged; only the surrounding types are reduced to what it needs (the
+// morgul headers pull in HDF5 etc.), and it is inside extern "C" so it can be
+// looked up by name. Launch config in morgul: grid (HM_WIDTH/32, HM_HEIGHT/32),
+// block (32, 32), one frame (one half module, 1024 x 256 uint16 = 512 KiB).
+constexpr uint32_t HM_WIDTH = 1024;
+constexpr uint32_t HM_HEIGHT = 256;
+constexpr size_t N_GAIN_MODES = 3;
+using GainRawPointers = std::array<double *, N_GAIN_MODES>;      // GainData::gain_t
+using PedestalRawPointers = std::array<float *, N_GAIN_MODES>;  // PedestalData::pedestal_t
+
 extern "C" {
+
+__global__ void jungfrau_image_corrections(GainRawPointers gains,
+                                           PedestalRawPointers pedestals,
+                                           const uint16_t *halfmodule_data,
+                                           uint16_t *out_corrected_data,
+                                           float energy_kev) {
+    int x = threadIdx.x + blockIdx.x * blockDim.x;
+    int y = threadIdx.y + blockIdx.y * blockDim.y;
+    int invert_y = HM_HEIGHT - 1 - y;
+    int index = y * HM_WIDTH + x;
+    int invert_index = invert_y * HM_WIDTH + x;
+    int gain_mode = halfmodule_data[index] >> 14;
+    float value = halfmodule_data[index] & 0x3fff;
+    if (gain_mode == 3) {
+        gain_mode = 2;
+    }
+
+    out_corrected_data[invert_index] = rintf((value - pedestals[gain_mode][index])
+                                             / (gains[gain_mode][index] * energy_kev));
+}
+// ---- end of copied kernel
 
 // One block per received packet: count 64-bit words that differ from the
 // expected pattern. `slot` of entry b is (first_slot + b) % ring_slots.
