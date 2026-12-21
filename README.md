@@ -99,6 +99,8 @@ with `../rxproto/tools/announce_mac.py` first. `rx-probe` needs root.
 ## GPU-resident receive ring (2026-12-21)
 
 Question: can the NIC write packets straight into HBM (rxproto PLAN step 8)?
+**Yes, with a `cuMemAlloc` buffer registered as a dma-buf.** The `mbind` route
+does not work (below).
 
 - `rxverbs/examples/gpureg.rs` tries each way of registering HBM-resident memory
   (64 MiB, `mlx5_0`): host mmap OK; mmap + `mbind` to NUMA node 1 + `ibv_reg_mr`
@@ -106,14 +108,62 @@ Question: can the NIC write packets straight into HBM (rxproto PLAN step 8)?
   `ibv_reg_dmabuf_mr` OK; `cuMemAlloc` + `ibv_reg_mr` FAIL (needs
   `nvidia_peermem`, which will not load here: DOCA-OFED's `ib_core` symbol
   versions differ from the ones the DKMS module was built against).
-- `rx-probe --payload-node 1` binds the payload ring to the HBM node (headers
-  stay in host memory). With it, the seeded lossy stream gives a summary
-  identical to the host ring, and the 9-stream line-rate run gives the same
-  99.7 Gb/s, 23.04 M packets, all in place, 0 lost, sampled frames verified; node
-  1 free memory drops by the ring size, so the pages are really there.
-- Not yet tested: a ring from `cudaMalloc`/dmabuf receiving packets (the CPU
-  cannot dereference those pointers, so verification needs a device-to-host
-  copy), and GPU kernels reading the HBM ring versus the host ring.
+- **`mbind` to node 1 does not keep a registered ring in HBM.** Registration
+  pins the pages long-term, which migrates them out of node 1 (checked with
+  `move_pages` after registration: 100% on node 0; before registration, 100% on
+  node 1). `rx-probe --payload-node` and `RdmaConfig::payload_node` therefore
+  just give an ordinary host ring. (An earlier version of this README claimed
+  otherwise, on the strength of a node-1 free-memory drop that was not checked
+  against the page placement.)
+- `RdmaConfig::payload_cuda` (`gpu-bench recv --alloc cuda`): non-mirrored ring
+  from `cuMemAlloc`, pre-filled with 0xEE, registered with `ibv_reg_dmabuf_mr`;
+  headers stay in host memory. The CPU cannot read the payload
+  (`payload_device_ptr` gives the device address).
+- **Proof that packets land in CUDA memory** (`gpu-bench recv --alloc cuda`,
+  `tx_probe --fast`): the driver reports the ring as device memory; the CPU never
+  writes it; a control run of the verify kernel on a never-written slot fails
+  all 1024 words per slot; then every received packet is checked on the GPU
+  against the payload pattern, and every 100th (or every packet, `--sample 1`)
+  is also copied back with `cuMemcpyDtoH` and checked on the CPU. 9 streams,
+  23.04 M packets, **98.6 Gb/s, 0 bad words in 23.6 G words, 230400 sampled
+  packets all good**, no loss (GPU verification of each batch of up to 64 packets
+  before reposting).
+- **Same check on the host ring** (`--alloc host`, the GPU reads the host ring):
+  with 9 streams the receiver only keeps up with ~41 Gb/s (9.6 M of 23.04 M
+  packets received), so the GPU has to wait on the link for every batch before
+  the slots can be reposted.
+- **Unexplained:** with 2, 4 and 9 streams the GPU check of the *host* ring
+  reports whole-packet mismatches (e.g. 161 of 711554 packets at 2 streams),
+  while the CPU, checking every packet of the same ring, finds none; `ld.global.cv`
+  loads reduce but do not remove it. 1 stream shows none; the CUDA ring shows none
+  at any rate. Possibly the GPU reading stale lines of NIC-written host memory,
+  but that is a guess; it was not investigated further.
+- **Kernel timing, no NIC** (`gpu-bench kernel`, stand-in correction kernel, not
+  the real morgul one; 512 MiB of 512 KiB frames, host buffer pinned by NIC
+  registration so the driver cannot migrate it; pedestal and output in HBM):
+
+  | frames per launch | memory | access | cold GB/s | warm GB/s | latency per launch |
+  |---|---|---|---|---|---|
+  | 1 | host | direct read | 88 | 91 | 10.8 us |
+  | 1 | host | copy engine to HBM, then kernel | 49 | 49 | 16.5 us |
+  | 1 | CUDA | direct | 188 | 199 | 7.3 us |
+  | 8 | host | direct | 247 | 14 | 20.7 us |
+  | 8 | host | copy + kernel | 196 | 201 | 30.1 us |
+  | 8 | CUDA | direct | 621 | 739 | 11.0 us |
+  | 18 | host | direct | 288 | 26 | 33.8 us |
+  | 18 | host | copy + kernel | 264 | 272 | 49.4 us |
+  | 18 | CUDA | direct | 753 | 935 | 15.6 us |
+
+  "cold" is the first pass over the buffer (closest to a ring the NIC has just
+  written); "warm" is repeated passes. Reading the host ring in place is 2-2.6x
+  slower than HBM at small launches and 2.6-3x at large ones, and the warm host-direct
+  numbers at 8 and 18 frames per launch drop to 14-26 GB/s, reproducibly and
+  unexplained. Copying first (single stream of copies) is slower per launch but
+  scales with batch size. Unpinned host memory read repeatedly by the GPU was
+  migrated to HBM by the driver within one run, which made "host" look as fast
+  as HBM until the buffer was pinned.
+- Not done: the real morgul kernels, and timing the kernels while the NIC is
+  receiving at line rate on the same memory system.
 
 ## Not done yet
 

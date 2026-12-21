@@ -49,9 +49,17 @@ pub struct RdmaConfig {
     /// Number of posted slots. Multiple of 8 (so the ring is page-aligned).
     pub slots: usize,
     pub mirrored: bool,
-    /// Bind the payload ring's pages to this NUMA node (e.g. the GH200's HBM node)
-    /// before registering. Headers always stay in ordinary host memory.
+    /// Bind the payload ring's pages to this NUMA node before registering.
+    /// Headers always stay in ordinary host memory. NOTE: on the GH200 this does
+    /// not put the ring in HBM: registering pins the pages, which migrates them
+    /// off the HBM node. Use `payload_cuda` for a ring in GPU memory.
     pub payload_node: Option<u32>,
+    /// Allocate the payload ring with `cuMemAlloc` (GPU memory) and register it
+    /// with the NIC as a dma-buf, so packets land directly in HBM. Implies
+    /// `mirrored = false`. The CPU cannot read the payload: use
+    /// `payload_device_ptr` and read it on the GPU (or `cuMemcpyDtoH`); the
+    /// `SlotSource` payload accessors panic. Headers stay in host memory.
+    pub payload_cuda: bool,
 }
 
 impl Default for RdmaConfig {
@@ -62,6 +70,7 @@ impl Default for RdmaConfig {
             slots: 2048,
             mirrored: true,
             payload_node: None,
+            payload_cuda: false,
         }
     }
 }
@@ -128,6 +137,7 @@ pub struct RdmaRing {
     slots: usize,
     mirrored: bool,
     payload_node: Option<u32>,
+    payload_cuda: bool,
     device_name: String,
 
     ctx: *mut ibv_context,
@@ -165,8 +175,9 @@ impl RdmaRing {
         // whatever was created so far.
         let mut r = RdmaRing {
             slots: cfg.slots,
-            mirrored: cfg.mirrored,
+            mirrored: cfg.mirrored && !cfg.payload_cuda,
             payload_node: cfg.payload_node,
+            payload_cuda: cfg.payload_cuda,
             device_name: ibdev_for_netdev(&cfg.netdev)?,
             ctx: null_mut(),
             pd: null_mut(),
@@ -238,7 +249,16 @@ impl RdmaRing {
         let ring_bytes = self.slots * PAYLOAD_BYTES;
         let rw = libc::PROT_READ | libc::PROT_WRITE;
         unsafe {
-            if self.mirrored {
+            if self.payload_cuda {
+                let cu = crate::cuda::cuda()?;
+                cu.set_current()?;
+                self.payload_map_len = ring_bytes;
+                let dptr = cu.alloc(ring_bytes)?;
+                self.payload_base = dptr as *mut u8;
+                // Sentinel, so a slot the NIC never wrote cannot match the pattern
+                cu.memset8(dptr, 0xEE, ring_bytes)?;
+                cu.sync()?;
+            } else if self.mirrored {
                 // One memfd mapped at two adjacent addresses: slot s and slot
                 // s + slots are the same memory.
                 self.payload_fd = libc::memfd_create(c"rxproto-ring".as_ptr(), libc::MFD_CLOEXEC);
@@ -289,7 +309,7 @@ impl RdmaRing {
             }
 
             // Place the pages, then fault them in so they exist before registration
-            if let Some(node) = self.payload_node {
+            if let Some(node) = self.payload_node.filter(|_| !self.payload_cuda) {
                 let mask: u64 = 1 << node;
                 // mbind(MPOL_BIND): allocate only from `node`
                 if libc::syscall(libc::SYS_mbind, self.payload_base, self.payload_map_len, 2, &mask as *const u64, 64usize, 0) != 0 {
@@ -297,7 +317,7 @@ impl RdmaRing {
                 }
             }
             // MADV_POPULATE_WRITE
-            if libc::madvise(self.payload_base.cast(), self.payload_map_len, 23) != 0 {
+            if !self.payload_cuda && libc::madvise(self.payload_base.cast(), self.payload_map_len, 23) != 0 {
                 return Err(os_err("populate payload ring"));
             }
 
@@ -318,7 +338,20 @@ impl RdmaRing {
             // ibv_reg_mr: pin memory and give the NIC a key (lkey) to DMA into
             // it. Registering the mirrored range covers both aliases.
             let access = ibv_access_flags::IBV_ACCESS_LOCAL_WRITE.0 as i32;
-            self.payload_mr = ibv_reg_mr(self.pd, self.payload_base.cast(), self.payload_map_len, access);
+            self.payload_mr = if self.payload_cuda {
+                // ibv_reg_dmabuf_mr: register GPU memory through a dma-buf
+                // exported by the CUDA driver (no nvidia_peermem needed). The
+                // iova is the device pointer, which is also what the receive
+                // work requests use as the buffer address. The MR keeps its
+                // own reference to the dma-buf, so the fd can be closed.
+                let cu = crate::cuda::cuda()?;
+                let fd = cu.dmabuf_fd(self.payload_base as u64, self.payload_map_len)?;
+                let mr = ibv_reg_dmabuf_mr(self.pd, 0, self.payload_map_len, self.payload_base as u64, fd, access);
+                libc::close(fd);
+                mr
+            } else {
+                ibv_reg_mr(self.pd, self.payload_base.cast(), self.payload_map_len, access)
+            };
             if self.payload_mr.is_null() {
                 return Err(os_err("ibv_reg_mr payload"));
             }
@@ -518,6 +551,16 @@ impl RdmaRing {
     pub fn wrong_size_packets(&self) -> u64 {
         self.wrong_size
     }
+    /// Device address of slot `k`'s payload (only with `payload_cuda`; for
+    /// other rings it is the ordinary virtual address, which the GPU can also
+    /// read on this platform)
+    pub fn payload_device_ptr(&self, k: u64) -> u64 {
+        self.payload_base as u64 + (k % self.slots as u64) * PAYLOAD_BYTES as u64
+    }
+    /// Base address of the payload ring (see `payload_device_ptr`)
+    pub fn payload_base_ptr(&self) -> u64 {
+        self.payload_base as u64
+    }
     pub fn device_name(&self) -> &str {
         &self.device_name
     }
@@ -537,12 +580,13 @@ impl SlotSource for RdmaRing {
     }
 
     fn payload(&self, k: u64) -> &[u8] {
+        assert!(!self.payload_cuda, "payload ring is in GPU memory; the CPU cannot read it");
         let s = (k % self.slots as u64) as usize;
         unsafe { std::slice::from_raw_parts(self.payload_base.add(s * PAYLOAD_BYTES), PAYLOAD_BYTES) }
     }
 
     fn contiguous(&self, k: u64, n: usize) -> Option<&[u8]> {
-        if n > PACKETS_PER_FRAME {
+        if n > PACKETS_PER_FRAME || self.payload_cuda {
             return None;
         }
         let s = (k % self.slots as u64) as usize;
@@ -589,7 +633,11 @@ impl Drop for RdmaRing {
             if !self.ctx.is_null() {
                 ibv_close_device(self.ctx);
             }
-            if !self.payload_base.is_null() {
+            if self.payload_cuda {
+                if !self.payload_base.is_null() && let Ok(cu) = crate::cuda::cuda() {
+                    cu.free(self.payload_base as u64);
+                }
+            } else if !self.payload_base.is_null() {
                 libc::munmap(self.payload_base.cast(), self.payload_map_len);
             }
             if !self.header_base.is_null() {

@@ -2,6 +2,7 @@
 //!
 //! Raw `rdma-mummy-sys` verbs throughout, mirroring `rxproto/src/rdma_ring.cpp`.
 
+pub mod cuda;
 pub mod ring;
 
 pub use rdma_mummy_sys as sys;

@@ -158,7 +158,7 @@ fn usage() -> ! {
          \x20               [--first-core C] [--seconds S] [--idle S]\n\
          \x20               [--verify | --verify-every N] [--static-payload]\n\
          \x20 --streams N      N threads on ports PORT..PORT+N-1\n\
-         \x20 --payload-node N bind the payload ring to NUMA node N (1 = GH200 HBM)\n         \x20 --seconds S      stop after S seconds (default: run until idle or Ctrl-C)\n\
+         \x20 --payload-node N bind payload ring pages to NUMA node N (they migrate off GH200 HBM at registration)\n         \x20 --seconds S      stop after S seconds (default: run until idle or Ctrl-C)\n\
          \x20 --idle S         once traffic has started, stop after S seconds of silence (default 2)\n\
          \x20 --verify-every N check every Nth delivered frame per stream; --verify = every frame\n\
          \x20 --static-payload payload depends on packet index only (matches tx_probe --fast)"
