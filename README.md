@@ -138,12 +138,15 @@ does not work (below).
   with 9 streams the receiver only keeps up with ~41 Gb/s (9.6 M of 23.04 M
   packets received), so the GPU has to wait on the link for every batch before
   the slots can be reposted.
-- **Unexplained:** with 2, 4 and 9 streams the GPU check of the *host* ring
-  reports whole-packet mismatches (e.g. 161 of 711554 packets at 2 streams),
-  while the CPU, checking every packet of the same ring, finds none; `ld.global.cv`
-  loads reduce but do not remove it. 1 stream shows none; the CUDA ring shows none
-  at any rate. Possibly the GPU reading stale lines of NIC-written host memory,
-  but that is a guess; it was not investigated further.
+- **Unexplained, and probably a bug in this crate's harness:** with 2, 4 and 9
+  streams the GPU check of the *host* ring reports whole-packet mismatches (e.g.
+  161 of 711554 packets at 2 streams), while the CPU, checking every packet of the
+  same ring, finds none; `ld.global.cv` loads reduce but do not remove it. 1
+  stream shows none, and the CUDA ring shows none at any rate. The C++ port
+  (`../rxproto`, `gpu_bench recv --alloc host`) runs the same check on the same
+  hardware at 1, 4 and 9 streams and finds **0** bad words, so a hardware
+  coherence problem (my first guess) is not supported; the cause is something
+  Rust-specific that was not found.
 - **Kernel timing, no NIC** (`gpu-bench kernel`, stand-in correction kernel, not
   the real morgul one; 512 MiB of 512 KiB frames, host buffer pinned by NIC
   registration so the driver cannot migrate it; pedestal and output in HBM):
