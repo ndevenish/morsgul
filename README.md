@@ -96,6 +96,25 @@ with `../rxproto/tools/announce_mac.py` first. `rx-probe` needs root.
   pair. Use `ethtool -S IF` `rx_packets_phy`. The sender's TX does show,
   because `tx_probe` sends through an `AF_PACKET` socket.
 
+## GPU-resident receive ring (2026-12-21)
+
+Question: can the NIC write packets straight into HBM (rxproto PLAN step 8)?
+
+- `rxverbs/examples/gpureg.rs` tries each way of registering HBM-resident memory
+  (64 MiB, `mlx5_0`): host mmap OK; mmap + `mbind` to NUMA node 1 + `ibv_reg_mr`
+  OK; `cuMemAlloc` + `ibv_reg_dmabuf_mr` OK; `cuMemCreate`/`cuMemMap` +
+  `ibv_reg_dmabuf_mr` OK; `cuMemAlloc` + `ibv_reg_mr` FAIL (needs
+  `nvidia_peermem`, which will not load here: DOCA-OFED's `ib_core` symbol
+  versions differ from the ones the DKMS module was built against).
+- `rx-probe --payload-node 1` binds the payload ring to the HBM node (headers
+  stay in host memory). With it, the seeded lossy stream gives a summary
+  identical to the host ring, and the 9-stream line-rate run gives the same
+  99.7 Gb/s, 23.04 M packets, all in place, 0 lost, sampled frames verified; node
+  1 free memory drops by the ring size, so the pages are really there.
+- Not yet tested: a ring from `cudaMalloc`/dmabuf receiving packets (the CPU
+  cannot dereference those pointers, so verification needs a device-to-host
+  copy), and GPU kernels reading the HBM ring versus the host ring.
+
 ## Not done yet
 
 - Headroom measurement (e.g. count empty polls, or `perf`), 36 streams, 400 Gb/s.

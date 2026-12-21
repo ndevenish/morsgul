@@ -49,6 +49,9 @@ pub struct RdmaConfig {
     /// Number of posted slots. Multiple of 8 (so the ring is page-aligned).
     pub slots: usize,
     pub mirrored: bool,
+    /// Bind the payload ring's pages to this NUMA node (e.g. the GH200's HBM node)
+    /// before registering. Headers always stay in ordinary host memory.
+    pub payload_node: Option<u32>,
 }
 
 impl Default for RdmaConfig {
@@ -58,6 +61,7 @@ impl Default for RdmaConfig {
             udp_port: 40000,
             slots: 2048,
             mirrored: true,
+            payload_node: None,
         }
     }
 }
@@ -123,6 +127,7 @@ const _: () = assert!(
 pub struct RdmaRing {
     slots: usize,
     mirrored: bool,
+    payload_node: Option<u32>,
     device_name: String,
 
     ctx: *mut ibv_context,
@@ -161,6 +166,7 @@ impl RdmaRing {
         let mut r = RdmaRing {
             slots: cfg.slots,
             mirrored: cfg.mirrored,
+            payload_node: cfg.payload_node,
             device_name: ibdev_for_netdev(&cfg.netdev)?,
             ctx: null_mut(),
             pd: null_mut(),
@@ -258,7 +264,7 @@ impl RdmaRing {
                         self.payload_base.add(half * ring_bytes).cast(),
                         ring_bytes,
                         rw,
-                        libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_POPULATE,
+                        libc::MAP_SHARED | libc::MAP_FIXED,
                         self.payload_fd,
                         0,
                     );
@@ -272,7 +278,7 @@ impl RdmaRing {
                     ptr::null_mut(),
                     ring_bytes,
                     rw,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
                     -1,
                     0,
                 );
@@ -280,6 +286,19 @@ impl RdmaRing {
                     return Err(os_err("mmap ring"));
                 }
                 self.payload_base = base.cast();
+            }
+
+            // Place the pages, then fault them in so they exist before registration
+            if let Some(node) = self.payload_node {
+                let mask: u64 = 1 << node;
+                // mbind(MPOL_BIND): allocate only from `node`
+                if libc::syscall(libc::SYS_mbind, self.payload_base, self.payload_map_len, 2, &mask as *const u64, 64usize, 0) != 0 {
+                    return Err(os_err("mbind payload ring"));
+                }
+            }
+            // MADV_POPULATE_WRITE
+            if libc::madvise(self.payload_base.cast(), self.payload_map_len, 23) != 0 {
+                return Err(os_err("populate payload ring"));
             }
 
             self.header_map_len = self.slots * HEADER_STRIDE;
