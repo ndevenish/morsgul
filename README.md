@@ -56,6 +56,13 @@ configurations (seeds, drop and swap rates, mirrored and plain rings).
   API as too large to maintain (issue #257, closed PR #258). PR #259, open,
   adds `ibv_create_flow`/`ibv_destroy_flow` to `ibverbs-sys`; with it,
   `ibverbs-sys` would cover everything this needs and `rxverbs-sys` could go.
+- `sideway` / `rdma-mummy-sys` (RDMA-Rust, active in 2026) are the most likely
+  replacement. `rdma-mummy-sys` uses current bindgen, has `ibv_create_flow`,
+  `ibv_poll_cq` and `ibv_post_recv`, and loads the real libibverbs at runtime
+  (no tie to the installed OFED version). It builds and works here with the
+  same clang-header workaround. `sideway` already has a safe `RawPacket` queue
+  pair type but no flow steering; the maintainers asked for use cases to start
+  adding it (RDMA-Rust/sideway#137, 2026-12-20).
 
 ## Not done yet
 
