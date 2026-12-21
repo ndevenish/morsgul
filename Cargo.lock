@@ -281,7 +281,9 @@ dependencies = [
 name = "rxverbs"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rdma-mummy-sys",
+ "rxring",
 ]
 
 [[package]]

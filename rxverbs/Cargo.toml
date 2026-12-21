@@ -7,3 +7,5 @@ publish.workspace = true
 
 [dependencies]
 rdma-mummy-sys = "0.2.6"
+rxring = { path = "../rxring" }
+libc = "0.2.176"
