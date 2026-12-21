@@ -169,7 +169,9 @@ That drop calls `cuMemFreeAsync` on `cuMemAlloc` memory. NVIDIA documents the ru
 equivalent (`cudaMalloc` memory may be freed with `cudaFreeAsync`, programming guide
 4.3.2.2) but the driver API reference does not say so, so
 `rxverbs/tests/cudarc_free_semantics.rs` checks that it leaves no error, leaks nothing
-and is safe with work still queued. If those tests ever fail, switch the ring back to
+and is safe with work still queued; `tests/ring_cuda_lifecycle.rs` (root, needs a NIC;
+set `RXVERBS_TEST_NETDEV`) creates and drops a GPU ring 40 times and checks GPU memory
+comes back. If those tests ever fail, switch the ring back to
 `cu_result::free_sync`. A `blocking_alloc` for cudarc is on the `blocking-alloc` branch of
 `ndevenish/cudarc` (unmerged, nothing proposed upstream).
 
