@@ -31,6 +31,12 @@ and hardware results; this repo follows it.
   - `examples/smoke.rs`: opens a netdev's RDMA device, registers memory and
     polls a CQ, without root.
   - `examples/gpureg.rs`: which ways of registering GPU memory work on this host.
+  - `examples/capdrop.rs`: drops `CAP_NET_RAW` after the rings exist and keeps
+    receiving (see "Running without root").
+  - `tests/cudarc_free_semantics.rs`: guards freeing `cuMemAlloc` memory through
+    cudarc's `CudaSlice` drop (needs a GPU). `tests/ring_cuda_lifecycle.rs`: creating
+    and dropping a GPU ring returns its memory (needs a GPU, a NIC and `CAP_NET_RAW`;
+    skips otherwise).
 
 ## Differences from the C++ prototype
 
@@ -48,6 +54,12 @@ cargo test --release
 cargo run --release --bin model-probe -- --frames 300 --seed 7 --drop 0.01 --swap 0.02
 cargo run --release -p rxverbs --example smoke -- ens3f0np0
 ```
+
+`cargo test` also runs the GPU tests in `rxverbs/tests/`; they skip themselves without a
+GPU (and, for the ring lifecycle test, without a NIC or `CAP_NET_RAW`). To run that one
+as root without making `target/` root-owned, build as yourself and run only the test
+binary under sudo:
+`CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E" cargo test -p rxverbs --test ring_cuda_lifecycle`.
 
 Needs `cmake` and a working libclang for bindgen, including clang's own
 headers (Ubuntu `libclang-common-18-dev`; without it bindgen fails with
@@ -101,7 +113,7 @@ this mlx5 setup.
 ## Hardware results (2026-12-21)
 
 Senders are the C++ `tx_probe` (`../rxproto/build/tx_probe`); MACs announced
-with `../rxproto/tools/announce_mac.py` first. `rx-probe` needs root.
+with `../rxproto/tools/announce_mac.py` first. `rx-probe` needs root or `CAP_NET_RAW` (see "Running without root").
 
 - **Correctness**: seeded lossy, reordered streams (`tx_probe --seed 7 --drop
   0.01 --swap 0.02`, and seeds 11 and 3 with heavier loss/reordering on a
@@ -151,7 +163,7 @@ GPU memory, and is it worth it?
 | `rxverbs/src/cuda.rs` | CUDA through the `cudarc` crate (driver API, dlopened, no build-time CUDA). This file only adds the dma-buf export and the pointer-type query, which `cudarc` has no safe wrapper for. The ring allocates with `cudarc::driver::result::malloc_sync` (plain `cuMemAlloc`), not a `CudaSlice` (see Registration). |
 | `rxverbs/kernels/bench.cu`, `build.rs` | PTX kernels built with `nvcc`: the pattern-verify kernel, a stand-in correction kernel, and morgul's `jungfrau_image_corrections`. |
 | `examples/gpureg.rs` | tries each way of registering GPU-resident memory. |
-| `gpu-bench recv` | receives real traffic (`tx_probe --fast` as sender) into a host or CUDA ring; checks every packet on the GPU (`--no-verify` to skip), samples packets on the CPU (`--sample N`), optionally runs the real kernel per frame (`--correct`). Needs root. |
+| `gpu-bench recv` | receives real traffic (`tx_probe --fast` as sender) into a host or CUDA ring; checks every packet on the GPU (`--no-verify` to skip), samples packets on the CPU (`--sample N`), optionally runs the real kernel per frame (`--correct`). Needs root or `CAP_NET_RAW`. |
 | `gpu-bench kernel` | no NIC: times a kernel on frames in host memory or HBM, read in place or after a copy-engine copy. |
 
 ### Registration
