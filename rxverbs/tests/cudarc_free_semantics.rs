@@ -1,9 +1,12 @@
 //! Guards an assumption we do not control: wrapping `cuMemAlloc` memory in a cudarc
 //! `CudaSlice` (via `upgrade_device_ptr`) makes its `Drop` call `cuMemFreeAsync` on
-//! memory that did not come from `cuMemAllocAsync`. NVIDIA does not document that as
-//! supported; it works on the driver we tested (580, CUDA 13.0). If a driver or cudarc
-//! update breaks it, these tests fail rather than a program silently leaking or
-//! poisoning cudarc's error state.
+//! memory that did not come from `cuMemAllocAsync`. NVIDIA's CUDA programming guide
+//! says the runtime equivalent is allowed (`cudaMalloc` memory may be freed with
+//! `cudaFreeAsync`; the free takes effect at the next stream synchronization), but the
+//! driver API reference for `cuMemFreeAsync` does not say so, and we rely on it working
+//! on the driver we tested (580, CUDA 13.0). If a driver or cudarc update breaks it,
+//! these tests fail rather than a program silently leaking or poisoning cudarc's error
+//! state.
 //!
 //! `RdmaRing` does not rely on this (it uses `malloc_sync`/`free_sync` directly). Needs
 //! a GPU; skipped when there is no CUDA device.
