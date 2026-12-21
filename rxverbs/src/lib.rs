@@ -1,2 +1,2 @@
 //! rdma-core raw-packet receive ring (work in progress)
-pub use rxverbs_sys as sys;
+pub use rdma_mummy_sys as sys;

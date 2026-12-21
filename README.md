@@ -16,11 +16,9 @@ and hardware results; this repo follows it.
   - `landing`: the `SlotSource` trait and the software `LandingRing`.
   - `assembler`: in-place / repair frame assembly.
   - `bin/model-probe`: same output as the C++ `model_probe`.
-- `rxverbs-sys`: bindgen bindings to `<infiniband/verbs.h>`, plus `shim.c` for
-  the inline functions bindgen cannot link (`ibv_post_recv`, `ibv_poll_cq`,
-  `ibv_create_flow`, `ibv_destroy_flow`, `ibv_query_port`).
-- `rxverbs`: will hold the `RdmaRing`. For now only `examples/smoke.rs`, which
-  opens a netdev's RDMA device, registers memory and polls a CQ (no root).
+- `rxverbs`: will hold the `RdmaRing`, on the `rdma-mummy-sys` bindings
+  (re-exported as `rxverbs::sys`). For now only `examples/smoke.rs`, which opens
+  a netdev's RDMA device, registers memory and polls a CQ (no root).
 
 ## Differences from the C++ prototype
 
@@ -39,30 +37,36 @@ cargo run --release --bin model-probe -- --frames 300 --seed 7 --drop 0.01 --swa
 cargo run --release -p rxverbs --example smoke -- ens3f0np0
 ```
 
-Needs `libibverbs-dev` (`rdma-core`). If libclang's own headers are missing
-(`stddef.h` not found; Ubuntu `libclang-common-N-dev`), `rxverbs-sys/build.rs`
-falls back on the C compiler's include directory.
+Needs `cmake` and a working libclang for bindgen, including clang's own
+headers (Ubuntu `libclang-common-18-dev`; without it bindgen fails with
+`'stddef.h' file not found`). At runtime it needs libibverbs (`rdma-core`), which
+`rdma-mummy-sys` loads dynamically.
 
 `model-probe` gives identical output to `../rxproto/build/model_probe` on 420
 configurations (seeds, drop and swap rates, mirrored and plain rings).
 
-## Why not an existing bindings crate
+## Choice of bindings crate
 
+- **`rdma-mummy-sys`** (RDMA-Rust, in use): current bindgen; covers every
+  inline verb this needs (`ibv_post_recv`, `ibv_poll_cq`, `ibv_create_flow`,
+  `ibv_destroy_flow`, `ibv_query_port`) as Rust rewrites of the C inline
+  functions, checked against this host's headers for `post_recv` and
+  `destroy_flow`. It builds against its own bundled headers (slightly older
+  than DOCA-OFED's) and loads the real libibverbs at runtime, so it is not tied
+  to the installed OFED version. Until 2026-12-21 this repo used its own
+  bindgen + C shim crate (`rxverbs-sys`, see history); that remains the
+  fallback if a rewrite ever drifts from rdma-core.
+- `sideway` (same organisation) has a safe `RawPacket` queue pair type but no
+  flow steering yet; the maintainers asked for use cases to start adding it
+  (RDMA-Rust/sideway#137, 2026-12-20). Moving the setup code onto it later is
+  the natural next step.
 - `rdma-sys` 0.3.0 has the inline functions, but pins bindgen 0.59, which panics
   on libclang 18 (anonymous unions). A fix (datenlord/rdma-sys#28) has been open
   since 2024; the repo has had no pushes since 2023.
 - `ibverbs` / `ibverbs-sys` (jonhoo/rust-ibverbs, maintained) has no raw-packet
   queue pairs and no flow steering. The maintainers declined a safe raw-packet
   API as too large to maintain (issue #257, closed PR #258). PR #259, open,
-  adds `ibv_create_flow`/`ibv_destroy_flow` to `ibverbs-sys`; with it,
-  `ibverbs-sys` would cover everything this needs and `rxverbs-sys` could go.
-- `sideway` / `rdma-mummy-sys` (RDMA-Rust, active in 2026) are the most likely
-  replacement. `rdma-mummy-sys` uses current bindgen, has `ibv_create_flow`,
-  `ibv_poll_cq` and `ibv_post_recv`, and loads the real libibverbs at runtime
-  (no tie to the installed OFED version). It builds and works here with the
-  same clang-header workaround. `sideway` already has a safe `RawPacket` queue
-  pair type but no flow steering; the maintainers asked for use cases to start
-  adding it (RDMA-Rust/sideway#137, 2026-12-20).
+  adds `ibv_create_flow`/`ibv_destroy_flow` to `ibverbs-sys`.
 
 ## Not done yet
 
