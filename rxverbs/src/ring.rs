@@ -19,8 +19,7 @@ use std::ffi::CStr;
 use std::io;
 use std::ptr::{self, null_mut};
 
-use crate::cuda::cudarc::driver::{CudaContext, result as cu_result};
-use std::sync::Arc;
+use crate::cuda::cudarc::driver::{CudaContext, CudaSlice, result as cu_result};
 use rdma_mummy_sys::*;
 use rxring::SlotSource;
 use rxring::header::{
@@ -150,8 +149,10 @@ pub struct RdmaRing {
     payload_mr: *mut ibv_mr,
     header_mr: *mut ibv_mr,
 
-    /// With `payload_cuda`: the context owning the GPU allocation at `payload_base`
-    cuda_ctx: Option<Arc<CudaContext>>,
+    /// With `payload_cuda`: owns the GPU allocation at `payload_base` (and keeps its
+    /// context alive). Declared so it is dropped after `Drop::drop` has deregistered
+    /// the memory regions that use it.
+    cuda_buf: Option<CudaSlice<u8>>,
     payload_base: *mut u8,
     payload_map_len: usize,
     payload_fd: i32,
@@ -190,7 +191,7 @@ impl RdmaRing {
             flow: null_mut(),
             payload_mr: null_mut(),
             header_mr: null_mut(),
-            cuda_ctx: None,
+            cuda_buf: None,
             payload_base: null_mut(),
             payload_map_len: 0,
             payload_fd: -1,
@@ -259,14 +260,18 @@ impl RdmaRing {
                 let ctx = CudaContext::new(0).map_err(err)?;
                 ctx.bind_to_thread().map_err(err)?;
                 self.payload_map_len = ring_bytes;
-                // Plain cuMemAlloc, not cudarc's `CudaSlice`: that uses the
-                // stream-ordered pool (cuMemAllocAsync), which the CUDA docs do
-                // not list as a dma-buf source. Only pool allocations that start
-                // a physical chunk export; the others fail with
-                // CUDA_ERROR_INVALID_VALUE (see gpureg, "cuda-pool-dmabuf").
+                // Plain cuMemAlloc, not `stream.alloc`: that uses the stream-ordered
+                // pool (cuMemAllocAsync), which is not a supported dma-buf source.
+                // Only pool allocations that start a physical chunk export; the
+                // others fail with CUDA_ERROR_INVALID_VALUE (see gpureg,
+                // "cuda-pool-dmabuf"). The pointer is wrapped in a `CudaSlice` so it
+                // is freed on drop; that frees it with cuMemFreeAsync, which NVIDIA
+                // documents for cudaMalloc memory (runtime API) but not explicitly
+                // for cuMemAlloc. tests/cudarc_free_semantics.rs guards it.
                 let dptr = cu_result::malloc_sync(ring_bytes).map_err(err)?;
+                let buf = ctx.default_stream().upgrade_device_ptr::<u8>(dptr, ring_bytes);
                 self.payload_base = dptr as *mut u8;
-                self.cuda_ctx = Some(ctx);
+                self.cuda_buf = Some(buf);
                 // Sentinel, so a slot the NIC never wrote cannot match the pattern
                 cu_result::memset_d8_sync(dptr, 0xEE, ring_bytes).map_err(err)?;
             } else if self.mirrored {
@@ -643,12 +648,7 @@ impl Drop for RdmaRing {
             if !self.ctx.is_null() {
                 ibv_close_device(self.ctx);
             }
-            if let Some(ctx) = self.cuda_ctx.take() {
-                // regions are deregistered above, so the memory can go
-                if ctx.bind_to_thread().is_ok() {
-                    let _ = cu_result::free_sync(self.payload_base as u64);
-                }
-            }
+            // `cuda_buf` is freed when the fields drop, after the regions above are gone
             if !self.payload_cuda && !self.payload_base.is_null() {
                 libc::munmap(self.payload_base.cast(), self.payload_map_len);
             }

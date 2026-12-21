@@ -163,6 +163,16 @@ one thread fails the same way. The earlier "9 threads" failure was simply nine 1
 pool allocations, about half of which cannot export. Why a pool allocation at the start
 of a 32 MiB chunk works is not documented; that part is inferred from the pattern.
 
+The ring allocates with `cuMemAlloc` and wraps the pointer in a `CudaSlice`
+(`upgrade_device_ptr`) so it is freed on drop, after the memory regions are deregistered.
+That drop calls `cuMemFreeAsync` on `cuMemAlloc` memory. NVIDIA documents the runtime
+equivalent (`cudaMalloc` memory may be freed with `cudaFreeAsync`, programming guide
+4.3.2.2) but the driver API reference does not say so, so
+`rxverbs/tests/cudarc_free_semantics.rs` checks that it leaves no error, leaks nothing
+and is safe with work still queued. If those tests ever fail, switch the ring back to
+`cu_result::free_sync`. A `blocking_alloc` for cudarc is on the `blocking-alloc` branch of
+`ndevenish/cudarc` (unmerged, nothing proposed upstream).
+
 `mbind` to node 1 leaves the pages on node 1 until registration, which pins them
 long-term and migrates them out of the HBM node (100% on node 0 afterwards, checked
 with `move_pages`). `rx-probe --payload-node` and `RdmaConfig::payload_node`
