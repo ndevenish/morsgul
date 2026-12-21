@@ -203,6 +203,28 @@ fn single_drop() {
 }
 
 #[test]
+fn wrap_at_every_offset() {
+    // Lose the first `d` packets of the first frame, so every later frame
+    // starts `d` slots short of a frame boundary. Frames 1008 and 1016 then
+    // cross the end of an 8-frame ring by 64-d slots: a plain ring must repair
+    // them, a mirrored one must not.
+    for d in 1..PACKETS_PER_FRAME as u32 {
+        let mut stream = perfect_stream(1000, 20);
+        for p in 0..d {
+            drop_packet(&mut stream, 1000, p);
+        }
+        for mirrored in [false, true] {
+            let r = run(&stream, RING, mirrored);
+            assert_eq!(r.corrupt_frames, 0, "d={d} mirrored={mirrored}");
+            assert_eq!(r.stats.frames_incomplete, 1);
+            let expect_repaired = if mirrored { 0 } else { 2 };
+            assert_eq!(r.stats.frames_repaired, expect_repaired, "d={d} mirrored={mirrored}");
+            assert_eq!(r.stats.frames_in_place, 19 - expect_repaired);
+        }
+    }
+}
+
+#[test]
 fn swap_within_frame() {
     let mut stream = perfect_stream(1000, 20);
     let i = index_of(&stream, 1003, 5);
