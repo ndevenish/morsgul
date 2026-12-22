@@ -1,6 +1,7 @@
 //! Take the place of the writer, and check the images against what `deluge` sent
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -37,6 +38,9 @@ struct Args {
     /// Check the pixels of one image in this many
     #[arg(long, default_value_t = 1)]
     verify_every: u64,
+    /// Save every message to files in this directory, instead of checking the pixels
+    #[arg(long, value_name = "DIR")]
+    record: Option<std::path::PathBuf>,
     /// Stop when nothing has arrived for this many seconds
     #[arg(long, default_value_t = 3.0)]
     idle: f32,
@@ -52,6 +56,8 @@ struct Header {
     shape: (u16, u16),
     detshape: (u16, u16),
     bitmode: u8,
+    /// C++ morgul does not say
+    #[serde(default)]
     corrected: bool,
 }
 
@@ -127,6 +133,19 @@ fn check_stream(args: &Args, stream: u16) -> Result<BTreeMap<u32, Seen>> {
         run.repeated += !run.indices.insert(header.frame_index) as u64;
         run.corrected += header.corrected as u64;
         received += 1;
+        if let Some(dir) = &args.record {
+            // Native lengths of the two parts, then the parts
+            let name = format!("{}_{stream:02}", header.acquisition);
+            let mut file = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(dir.join(name))?;
+            file.write_all(&(message[0].len() as u32).to_le_bytes())?;
+            file.write_all(&(chunk.len() as u32).to_le_bytes())?;
+            file.write_all(&message[0])?;
+            file.write_all(chunk)?;
+            continue;
+        }
         if !received.is_multiple_of(args.verify_every) {
             continue;
         }

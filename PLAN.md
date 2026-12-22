@@ -353,10 +353,16 @@ no harm **provided their slots are zeroed** (see step 2).
      morgul's format, but its own name: `/dev/shm/morgul-live-pedestals.h5`.
    - An image that cannot be corrected is sent raw, with `corrected: false` in its header.
      C++ drops them.
-   - Not tested: against C++ (step 5). The simulated images use only G0 outside pedestal
-     runs; the other gains are only covered by the kernel tests.
 5. **Compare with C++, then real hardware.** Run the same raw frames through both and
    require identical output. Then one real module, then all 18. Needs the switch fix.
+   - *C++ comparison done 2026-12-22*, with `tools/compare-cpp`. Every message is identical
+     byte for byte, for all 36 half modules: two pedestal runs, raw images, and images
+     corrected with each set of pedestals. The frames are made up, and include every gain,
+     random values, dead pixels and pixels in the wrong gain.
+   - One exception, which is a bug in C++: its buffer is 360 bytes too small for an image of
+     pure noise, so the last 4 rows are lost. Real images compress, so should not be affected.
+   - Not compared: anything before the image is assembled (slsReceiver), incomplete images,
+     and frames from the real detector.
 
 ## Known bugs
 

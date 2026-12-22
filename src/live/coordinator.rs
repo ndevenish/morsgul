@@ -390,6 +390,7 @@ impl Coordinator {
         let mut passed = BTreeMap::new();
         let mut exposures = BTreeMap::<u64, usize>::new();
         let mut failed = Vec::new();
+        let mut warnings = BTreeMap::<String, Vec<String>>::new();
         let (mut with_flags, mut without_flags) = (0, 0);
         for r in received {
             let name = self.name(r.module.half_module);
@@ -406,7 +407,7 @@ impl Coordinator {
                 false => with_flags += 1,
             }
             for w in &verdict.warnings {
-                status.warnings.push(format!("{name}: {w}"));
+                warnings.entry(w.clone()).or_default().push(name.clone());
             }
             match verdict.failure {
                 Some(why) => failed.push(format!("{name} ({why})")),
@@ -415,6 +416,10 @@ impl Coordinator {
                     passed.insert(r.module.half_module, (exposure_ns, values));
                 }
             }
+        }
+        for (warning, modules) in warnings {
+            let which = self.which(&modules);
+            status.warnings.push(format!("{warning}: {which}"));
         }
         // They should all agree
         let exposure = exposures.iter().max_by_key(|(_, n)| **n).map(|(e, _)| *e);

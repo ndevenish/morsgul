@@ -20,7 +20,7 @@ use std::{
     net::{Ipv4Addr, UdpSocket},
     os::fd::{AsRawFd, OwnedFd},
     str::FromStr,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -33,7 +33,8 @@ use morsgul::utils::{DelugeTrigger, check_raw_permission, raw_socket};
 use pnet::datalink::{self, MacAddr};
 use rxring::SlsDetectorHeader;
 use rxring::header::{
-    ETH_IP_UDP_BYTES, PACKETS_PER_FRAME, PAYLOAD_BYTES, SPLIT_OFFSET, WIRE_PACKET_BYTES,
+    ETH_IP_UDP_BYTES, FRAME_BYTES, PACKETS_PER_FRAME, PAYLOAD_BYTES, SPLIT_OFFSET,
+    WIRE_PACKET_BYTES,
 };
 use rxring::packet::Route;
 use rxring::pattern::{dark_value, make_header};
@@ -104,6 +105,11 @@ struct Args {
     #[arg(long, value_name = "ADU", conflicts_with_all = ["scenario", "pedestal"])]
     signal: Option<u16>,
 
+    /// Send the images in this file on every stream: raw 16-bit half modules, one after
+    /// another. With --pedestal, that is only used for the header flags.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["scenario", "signal"])]
+    replay: Option<std::path::PathBuf>,
+
     /// Do not send this stream at all. Can be repeated.
     #[arg(long, value_name = "STREAM")]
     silent: Vec<usize>,
@@ -146,6 +152,8 @@ struct Simulation {
     broken: bool,
     signal: u16,
     lose_images: Vec<u64>,
+    /// Send these instead of simulated images
+    replay: Option<Arc<Vec<u8>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -299,7 +307,12 @@ impl Stream {
     /// Send one acquisition, returning the number of packets sent
     fn send(&mut self, frames: u64, exptime: f32) -> io::Result<u64> {
         let pedestal = self.simulation.as_ref().and_then(|s| s.pedestal);
-        let frames = pedestal.map_or(frames, |(f, l)| 2 * f as u64 * l as u64);
+        let replay = self.simulation.as_ref().and_then(|s| s.replay.as_ref());
+        let frames = match (replay, pedestal) {
+            (Some(r), _) => (r.len() / FRAME_BYTES) as u64,
+            (_, Some((f, l))) => 2 * f as u64 * l as u64,
+            _ => frames,
+        };
         let first_frame = self.next_frame;
         self.next_frame += frames;
         if self.silent {
@@ -380,6 +393,13 @@ impl Stream {
             };
             let image = &mut images[mode as usize];
             let packets = image.as_chunks_mut::<WIRE_PACKET_BYTES>().0;
+            if let Some(replay) = &simulation.replay {
+                let pixels = &replay[i as usize * FRAME_BYTES..][..FRAME_BYTES];
+                let payloads = pixels.as_chunks::<PAYLOAD_BYTES>().0;
+                for (out, payload) in packets.iter_mut().zip(payloads) {
+                    out[SPLIT_OFFSET..].copy_from_slice(payload);
+                }
+            }
             for (p, out) in packets.iter_mut().enumerate() {
                 let mut header = self.header(first_frame + i, p as u32, exptime);
                 if simulation.gain_flags {
@@ -431,6 +451,19 @@ impl Streams {
             "{count} streams from port {} go past the last port",
             args.target_port
         );
+        let replay = match &args.replay {
+            Some(file) => {
+                let images = std::fs::read(file)
+                    .with_context(|| format!("cannot read {}", file.display()))?;
+                ensure!(
+                    !images.is_empty() && images.len().is_multiple_of(FRAME_BYTES),
+                    "{} is not whole half-module images",
+                    file.display()
+                );
+                Some(Arc::new(images))
+            }
+            None => None,
+        };
         let interfaces = datalink::interfaces();
         let (done_tx, done) = mpsc::channel();
         let mut start = Vec::new();
@@ -462,15 +495,15 @@ impl Streams {
                     swap_prob: args.swap,
                     ..Default::default()
                 }),
-                simulation: (args.pedestal.is_some() || args.signal.is_some()).then(|| {
-                    Simulation {
+                simulation: (args.pedestal.is_some() || args.signal.is_some() || replay.is_some())
+                    .then(|| Simulation {
                         pedestal: args.pedestal,
                         gain_flags: !args.no_gain_flags,
                         broken: args.broken.contains(&index),
                         signal: args.signal.unwrap_or(0),
                         lose_images: args.lose_image.clone(),
-                    }
-                }),
+                        replay: replay.clone(),
+                    }),
                 silent: args.silent.contains(&index),
             };
             if index % args.streams == 0 {
