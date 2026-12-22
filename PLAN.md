@@ -180,10 +180,10 @@ use that copy. It is dropped when every stream that took part has ended.
 - **IOC disconnected:** an epicars `Watcher` keeps returning the last value and
   does not say it is stale. So every PV is also read every 2 s, and a run that starts
   with one not read for 8 s uses its last value and logs an error.
-- **Back-to-back runs:** a stream that lost packets only ends on timeout (500 ms in
-  `morgul-live` today). A run starting before that would inherit the old settings,
-  so the gap must be longer, or the frame counter must restart each run so the
-  change can be detected.
+- **Back-to-back runs:** the detector's frame counter carries on from run to run (seen
+  2026-12-22: 1, 101, 201). A frame past the end of the run, after a pause, starts a new run.
+  If the number of images is unknown or too high, or the detector was stopped early, only the
+  timeout (500 ms) ends a run, so leave longer than that before the next one.
 - The start script sets the mode for every run, including normal ones. After the
   freeze it can set it back to normal safely.
 
@@ -417,6 +417,7 @@ no harm **provided their slots are zeroed** (see step 2).
    - **First packets from the 9M, 2026-12-22.** 100 frames at 500 Hz, chips off: 35 of 36
      streams, every image complete. Nothing came from M625 half 1 (module 8, second
      interface, UDP port 30017), and the NIC did not see its packets either.
+     A later run with the fixes below: 3500 images saved, 0.7 s, and no other errors.
    - The detector numbers its modules along each row. We had assumed down each column, but
      only in checks and in the test sender. The receiver now takes the position of each stream
      from the headers, and reports an error if it changes or two streams have the same one.
@@ -436,8 +437,6 @@ both were fixed on 2026-12-22. Do not mix pedestals and data from before and aft
 
 - Does `daq_info` show forced gain image by image in pedestal mode? Record the headers of
   one short pedestal run.
-- Does the detector's frame counter restart each run? Probably not: after a run of 100 its
-  next frame number went from 1 to 101. Check the start of a second run.
 - Which IOC serves the new PVs (names agreed for now, see "Run settings"). Is
   `BL24I-JUNGFRAU:LIVE:` right for the status PVs?
 - Static MAC entries on the switch, which is blocked on access to it (`../rxproto/PLAN.md`).
