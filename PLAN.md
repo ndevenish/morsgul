@@ -429,6 +429,12 @@ no harm **provided their slots are zeroed** (see step 2).
      each stream. `daq_info` does show the forced gain of each image: every stream had it, and
      it matched our pattern for all of M595 half 0 (the log only shows the first failure). The
      pedestals were rejected, as no pixel was in gain 0, which is right with the chips off.
+   - **First pedestals from the 9M, 2026-12-22.** Chips on, 200 V, 1 ms exposure: good for all 36
+     half modules, and the headers matched our pattern for all of them. With no writer
+     connected, the images are dropped but the pedestals are still made.
+   - With exposure and period both 1 ms, the images came every 1.0025 ms, not 1 ms: the
+     detector stretches the period if the exposure does not fit.
+   - Raw dark images with the chips on compress only 1.4 times: 13.5 GB/s at 1 kHz.
    - The detector numbers its modules along each row. We had assumed down each column, but
      only in checks and in the test sender. The receiver now takes the position of each stream
      from the headers, and reports an error if it changes or two streams have the same one.
