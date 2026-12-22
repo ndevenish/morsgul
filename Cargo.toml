@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["rxring", "rxverbs"]
+members = ["rxring", "rxverbs", "morgul-gpu"]
 # So that plain cargo commands and the pre-commit hooks cover every crate
-default-members = [".", "rxring", "rxverbs"]
+default-members = [".", "rxring", "rxverbs", "morgul-gpu"]
 # A submodule with its own lockfile and lints, used only as a dependency
 exclude = ["epicars"]
 

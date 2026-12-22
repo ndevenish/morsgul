@@ -12,4 +12,4 @@ pub mod tracker;
 pub use assembler::{Assembler, AssemblerStats, Frame, HeldFrame};
 pub use header::SlsDetectorHeader;
 pub use landing::{LandingRing, Overrun, PacketRing, SlotSource};
-pub use tracker::{FrameTracker, TrackedFrame};
+pub use tracker::{FrameTracker, LOOKBACK, TrackedFrame};

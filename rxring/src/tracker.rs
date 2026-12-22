@@ -186,6 +186,14 @@ impl FrameTracker {
         self.advance(false);
     }
 
+    /// The packet in slot `k` is not wanted: count it as late, and leave it out of
+    /// any frame. Use in place of [`packet`](Self::packet).
+    pub fn discard(&mut self, k: u64) {
+        self.processed = k + 1;
+        self.stats.packets_seen += 1;
+        self.stats.late_packets += 1;
+    }
+
     /// Finish every frame still waiting for packets
     pub fn flush(&mut self) {
         self.advance(true);
@@ -342,6 +350,21 @@ mod tests {
         let f = t.pop().unwrap();
         assert_eq!((f.header.daq_info, f.header.row), (1 << 12, 3));
         t.release(f);
+    }
+
+    #[test]
+    fn a_discarded_packet_joins_no_frame_and_frees_its_slot() {
+        let mut t = FrameTracker::new();
+        t.discard(0);
+        assert_eq!(t.releasable(), 1);
+        for p in 0..PACKETS_PER_FRAME as u32 {
+            t.packet(1 + p as u64, &make_header(7, p));
+        }
+        let frame = t.pop().unwrap();
+        assert_eq!((frame.frame_number(), frame.in_order), (7, Some(1)));
+        assert_eq!(t.stats().late_packets, 1);
+        t.release(frame);
+        assert_eq!(t.releasable(), 1 + PACKETS_PER_FRAME as u64);
     }
 
     #[test]

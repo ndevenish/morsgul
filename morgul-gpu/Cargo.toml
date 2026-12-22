@@ -1,0 +1,13 @@
+[package]
+name = "morgul-gpu"
+description = "GPU image processing, and compression of the results"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rxring = { path = "../rxring" }
+rxverbs = { path = "../rxverbs" }
+# Bundles LZ4 1.10.0, the version C++ morgul uses, so the output is identical
+lz4-sys = "=1.11.1"
+

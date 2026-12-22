@@ -6,6 +6,8 @@ use clap::Args;
 
 /// Prefix of the PVs that describe a run
 pub const DEFAULT_META_PREFIX: &str = "BL24I-JUNGFRAU-META:FD:";
+/// Wavelength of the beam, in Angstrom
+pub const WAVELENGTH: &str = "BL24I-MO-DCM-01:WAVELENGTH.RBV";
 /// Prefix of the PVs that `morgul-writer` serves
 pub const DEFAULT_WRITER_PREFIX: &str = "BL24I-JUNGFRAU:FD:";
 

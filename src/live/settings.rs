@@ -1,0 +1,332 @@
+//! Settings of a run, from EPICS.
+//!
+//! The PVs are monitored all the time, so that the values are already in memory
+//! when the first packet of a run arrives.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use epicars::Client;
+use epicars::dbr::DbrValue;
+use tokio::runtime::Handle;
+use tokio::time::MissedTickBehavior;
+
+use crate::pvs::{MetaPv, MetaPvOptions, RunMode, WAVELENGTH};
+
+/// Read every PV this often, as a monitor does not tell us that its IOC has gone
+const CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// Warn if a PV has not been read for this long
+const STALE: Duration = Duration::from_secs(8);
+/// Warn if a PV changes this close to the start of a run
+const TOO_CLOSE: Duration = Duration::from_secs(1);
+
+/// The settings of one run
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunSettings {
+    /// 0 if not known
+    pub num_images: u32,
+    pub mode: RunMode,
+    pub pedestal_frames: u32,
+    pub pedestal_loops: u32,
+    /// Angstrom
+    pub wavelength: Option<f64>,
+}
+
+/// Settings as they were at one moment
+#[derive(Debug, Clone)]
+pub struct Frozen {
+    pub settings: RunSettings,
+    /// Reasons to doubt the settings
+    pub problems: Vec<String>,
+}
+
+/// What we know about one PV
+#[derive(Debug, Clone)]
+struct Reading {
+    name: String,
+    /// The value, or why it cannot be used
+    value: Option<Result<f64, String>>,
+    /// When we last heard from the IOC
+    confirmed: Option<Instant>,
+    /// When the value last changed, not counting the first time we read it
+    changes: Vec<Instant>,
+}
+
+impl Reading {
+    fn new(name: String) -> Self {
+        Reading {
+            name,
+            value: None,
+            confirmed: None,
+            changes: Vec::new(),
+        }
+    }
+
+    fn update(&mut self, value: Result<f64, String>, now: Instant) {
+        self.confirmed = Some(now);
+        if self.value.as_ref().is_some_and(|old| *old != value) {
+            // Only the recent ones matter
+            self.changes.retain(|t| now - *t < Duration::from_secs(60));
+            self.changes.push(now);
+        }
+        self.value = Some(value);
+    }
+}
+
+struct Readings {
+    num_images: Reading,
+    mode: Reading,
+    pedestal_frames: Reading,
+    pedestal_loops: Reading,
+    wavelength: Reading,
+}
+
+impl Readings {
+    fn all(&mut self) -> [&mut Reading; 5] {
+        [
+            &mut self.num_images,
+            &mut self.mode,
+            &mut self.pedestal_frames,
+            &mut self.pedestal_loops,
+            &mut self.wavelength,
+        ]
+    }
+
+    fn freeze(&self, now: Instant) -> Frozen {
+        let mut problems = Vec::new();
+        let mut read = |r: &Reading| -> Option<f64> {
+            let value = match &r.value {
+                None => {
+                    problems.push(format!("{} has never been read", r.name));
+                    return None;
+                }
+                Some(Err(e)) => {
+                    problems.push(format!("{}: {e}", r.name));
+                    return None;
+                }
+                Some(Ok(v)) => *v,
+            };
+            if let Some(age) = r.confirmed.map(|t| now - t)
+                && age > STALE
+            {
+                problems.push(format!(
+                    "{} has not been readable for {:.0} s: using its last value, {value}",
+                    r.name,
+                    age.as_secs_f32()
+                ));
+            }
+            if let Some(age) = r.changes.last().map(|t| now - *t)
+                && age < TOO_CLOSE
+            {
+                problems.push(format!(
+                    "{} changed to {value} only {} ms before the first packet",
+                    r.name,
+                    age.as_millis()
+                ));
+            }
+            Some(value)
+        };
+
+        let count = |v: Option<f64>| v.map_or(0, |v| v.max(0.0) as u32);
+        let num_images = count(read(&self.num_images));
+        let mode = read(&self.mode);
+        // Only complain about the ones this run needs
+        let pedestal = mode == Some(RunMode::Pedestal as i32 as f64);
+        let (pedestal_frames, pedestal_loops) = if pedestal {
+            (
+                count(read(&self.pedestal_frames)),
+                count(read(&self.pedestal_loops)),
+            )
+        } else {
+            (0, 0)
+        };
+        let wavelength = if mode == Some(RunMode::Normal as i32 as f64) {
+            read(&self.wavelength)
+        } else {
+            self.wavelength.value.clone().and_then(Result::ok)
+        };
+
+        if num_images == 0 {
+            problems.push("the number of images is not known".to_string());
+        }
+        let mode = match mode.map(|v| RunMode::try_from(v as i32)) {
+            Some(Ok(mode)) => mode,
+            Some(Err(e)) => {
+                problems.push(format!("{e}: treating the run as raw"));
+                RunMode::Raw
+            }
+            None => {
+                problems.push("the run mode is not known: treating the run as raw".to_string());
+                RunMode::Raw
+            }
+        };
+        Frozen {
+            settings: RunSettings {
+                num_images,
+                mode,
+                pedestal_frames,
+                pedestal_loops,
+                wavelength,
+            },
+            problems,
+        }
+    }
+}
+
+/// Keeps the settings up to date
+#[derive(Clone)]
+pub struct SettingsMonitor(Arc<Mutex<Readings>>);
+
+impl SettingsMonitor {
+    /// Start monitoring, on `runtime`
+    pub fn start(runtime: &Handle, client: Arc<Client>, pvs: &MetaPvOptions) -> Self {
+        let monitor = SettingsMonitor(Arc::new(Mutex::new(Readings {
+            num_images: Reading::new(pvs.name(MetaPv::NumCapture)),
+            mode: Reading::new(pvs.name(MetaPv::RunMode)),
+            pedestal_frames: Reading::new(pvs.name(MetaPv::PedestalFrames)),
+            pedestal_loops: Reading::new(pvs.name(MetaPv::PedestalLoops)),
+            wavelength: Reading::new(WAVELENGTH.to_string()),
+        })));
+        for i in 0..5 {
+            runtime.spawn(monitor.clone().watch(client.clone(), i));
+        }
+        monitor
+    }
+
+    /// The settings as they are now. Never waits for the network.
+    pub fn freeze(&self) -> Frozen {
+        self.0.lock().unwrap().freeze(Instant::now())
+    }
+
+    /// Has every PV been read?
+    pub fn all_read(&self) -> bool {
+        let mut readings = self.0.lock().unwrap();
+        readings.all().iter().all(|r| r.confirmed.is_some())
+    }
+
+    /// PVs that changed just after `start`, and so perhaps too late
+    pub fn changed_just_after(&self, start: Instant) -> Vec<String> {
+        let mut readings = self.0.lock().unwrap();
+        let mut late = Vec::new();
+        for r in readings.all() {
+            if let Some(t) = r
+                .changes
+                .iter()
+                .find(|t| **t > start && **t - start < TOO_CLOSE)
+            {
+                late.push(format!(
+                    "{} changed {} ms after the first packet, too late for this run",
+                    r.name,
+                    (*t - start).as_millis()
+                ));
+            }
+        }
+        late
+    }
+
+    async fn watch(self, client: Arc<Client>, which: usize) {
+        let name = self.0.lock().unwrap().all()[which].name.clone();
+        let update = |value: Result<f64, String>| {
+            self.0.lock().unwrap().all()[which].update(value, Instant::now());
+        };
+        let mut watcher = client.watch::<DbrValue>(&name);
+        let mut check = tokio::time::interval(CHECK_INTERVAL);
+        check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                changed = watcher.changed() => {
+                    if changed.is_err() {
+                        return; // the client has been stopped
+                    }
+                    if let Ok(value) = watcher.borrow_and_update() {
+                        update(number(&value));
+                    }
+                }
+                _ = check.tick() => {
+                    let read = client.get::<DbrValue>(&name);
+                    if let Ok(Ok(value)) = tokio::time::timeout(CHECK_INTERVAL, read).await {
+                        update(number(&value));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn number(value: &DbrValue) -> Result<f64, String> {
+    f64::try_from(value).map_err(|_| format!("expected a number, not {value:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn readings(now: Instant, values: [f64; 5]) -> Readings {
+        let mut r = Readings {
+            num_images: Reading::new("N".into()),
+            mode: Reading::new("MODE".into()),
+            pedestal_frames: Reading::new("F".into()),
+            pedestal_loops: Reading::new("L".into()),
+            wavelength: Reading::new("W".into()),
+        };
+        for (reading, v) in r.all().into_iter().zip(values) {
+            reading.update(Ok(v), now);
+        }
+        r
+    }
+
+    #[test]
+    fn good_settings_have_no_problems() {
+        let t = Instant::now();
+        let f = readings(t, [2000.0, 2.0, 20.0, 50.0, 0.6]).freeze(t);
+        assert_eq!(f.problems, Vec::<String>::new());
+        assert_eq!(
+            f.settings,
+            RunSettings {
+                num_images: 2000,
+                mode: RunMode::Pedestal,
+                pedestal_frames: 20,
+                pedestal_loops: 50,
+                wavelength: Some(0.6)
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_settings_are_reported_not_fatal() {
+        let t = Instant::now();
+        let mut r = readings(t, [100.0, 7.0, 0.0, 0.0, 0.6]);
+        let f = r.freeze(t);
+        assert_eq!(
+            (f.settings.num_images, f.settings.mode),
+            (100, RunMode::Raw)
+        );
+        assert_eq!(f.problems.len(), 1, "{:?}", f.problems);
+
+        r.num_images = Reading::new("N".into());
+        r.mode = Reading::new("MODE".into());
+        let f = r.freeze(t);
+        assert_eq!((f.settings.num_images, f.settings.mode), (0, RunMode::Raw));
+        assert!(f.problems.iter().any(|p| p == "N has never been read"));
+        assert!(f.problems.iter().any(|p| p == "MODE has never been read"));
+    }
+
+    #[test]
+    fn stale_and_recently_changed_values_are_reported() {
+        let t = Instant::now();
+        let s = Duration::from_secs(1);
+        let mut r = readings(t, [100.0, 1.0, 0.0, 0.0, 0.6]);
+        assert_eq!(r.freeze(t + 5 * s).problems.len(), 0);
+        // N changes, and MODE is read again but is the same
+        r.num_images.update(Ok(200.0), t + 9 * s);
+        r.mode.update(Ok(1.0), t + 9 * s);
+        let f = r.freeze(t + 9 * s + s / 2);
+        assert_eq!(f.settings.num_images, 200);
+        assert_eq!(f.problems.len(), 1, "{:?}", f.problems);
+        assert!(f.problems[0].contains("500 ms before"), "{:?}", f.problems);
+        // Nobody answers after that
+        let f = r.freeze(t + 30 * s);
+        assert_eq!(f.settings.num_images, 200);
+        assert!(f.problems[0].contains("not been readable for 21 s"));
+    }
+}

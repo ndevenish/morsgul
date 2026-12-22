@@ -131,6 +131,11 @@ impl<R: DeviceRing> GpuAssembler<R> {
         self.tracker.packet(k, self.ring.header(k));
     }
 
+    /// The packet in slot `k` is not wanted. Use in place of `on_completion`.
+    pub fn discard(&mut self, k: u64) {
+        self.tracker.discard(k);
+    }
+
     /// Pass finished frames to `sink`, and give back the slots of frames the GPU
     /// has finished with. Never waits for the GPU.
     ///
