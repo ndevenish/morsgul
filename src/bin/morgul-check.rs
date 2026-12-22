@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -42,9 +43,10 @@ struct Args {
     /// Adds to files that are already there.
     #[arg(long, value_name = "DIR")]
     record: Option<std::path::PathBuf>,
-    /// Stop when nothing has arrived for this many seconds
-    #[arg(long, default_value_t = 3.0)]
-    idle: f32,
+    /// Stop when nothing has arrived for this many seconds. Otherwise, keep going until
+    /// Ctrl-C.
+    #[arg(long)]
+    idle: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +75,7 @@ struct Seen {
     corrupt: u64,
     packets_missing: u64,
     bytes: u64,
+    last: Option<Instant>,
 }
 
 /// What a corrected image should be: the dark image is the same as in the pedestal
@@ -93,14 +96,14 @@ fn expected_photons(args: &Args, (row, column): (u16, u16)) -> Result<Option<Vec
     ))
 }
 
-fn check_stream(args: &Args, stream: u16) -> Result<BTreeMap<u32, Seen>> {
+/// `runs` is what this stream got in each run
+fn check_stream(args: &Args, stream: u16, runs: &Mutex<BTreeMap<u32, Seen>>) -> Result<()> {
     let socket = zmq::Context::new().socket(zmq::PULL)?;
     socket.set_rcvhwm(1000)?;
     socket.set_rcvtimeo(100)?;
     socket.connect(&format!("tcp://{}:{}", args.host, args.zmq_port + stream))?;
     let mut expected = None;
     let mut last_position = None;
-    let mut seen = BTreeMap::<u32, Seen>::new();
     let mut last = None;
     let mut received = 0u64;
     let started = Instant::now();
@@ -109,8 +112,9 @@ fn check_stream(args: &Args, stream: u16) -> Result<BTreeMap<u32, Seen>> {
             Ok(m) => m,
             Err(zmq::Error::EAGAIN) => {
                 let quiet = last.map_or(started.elapsed() / 5, |t: Instant| t.elapsed());
-                if quiet > Duration::from_secs_f32(args.idle) {
-                    return Ok(seen);
+                let idle = args.idle.map(Duration::from_secs_f32);
+                if idle.is_some_and(|idle| quiet > idle) {
+                    return Ok(());
                 }
                 continue;
             }
@@ -129,7 +133,9 @@ fn check_stream(args: &Args, stream: u16) -> Result<BTreeMap<u32, Seen>> {
             expected = expected_photons(args, position)?;
         }
         last_position = Some(position);
-        let run = seen.entry(header.acquisition).or_default();
+        let mut runs = runs.lock().unwrap();
+        let run = runs.entry(header.acquisition).or_default();
+        run.last = last;
         run.positions.insert(position);
         run.bytes += chunk.len() as u64;
         run.repeated += !run.indices.insert(header.frame_index) as u64;
@@ -183,55 +189,88 @@ fn check_stream(args: &Args, stream: u16) -> Result<BTreeMap<u32, Seen>> {
     }
 }
 
+/// A run has ended if there is nothing from it for this long
+const RUN_OVER: Duration = Duration::from_secs(1);
+
 fn main() -> Result<()> {
     let args = Args::parse();
     if let Some(dir) = &args.record {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
-    let threads: Vec<_> = (0..args.streams)
-        .map(|i| {
-            let args = args.clone();
-            std::thread::spawn(move || check_stream(&args, i))
+    let streams: Vec<_> = (0..args.streams)
+        .map(|_| Arc::new(Mutex::new(BTreeMap::new())))
+        .collect();
+    let mut threads: Vec<_> = (0..args.streams)
+        .zip(&streams)
+        .map(|(i, runs)| {
+            let (args, runs) = (args.clone(), runs.clone());
+            (i, std::thread::spawn(move || check_stream(&args, i, &runs)))
         })
         .collect();
-    let mut runs = BTreeMap::<u32, Vec<Seen>>::new();
-    for (i, t) in threads.into_iter().enumerate() {
-        match t.join().expect("a checking thread panicked") {
-            Ok(seen) => {
-                for (run, s) in seen {
-                    runs.entry(run).or_default().push(s);
-                }
+
+    println!(
+        "Taking images from {} streams, starting with {}:{}",
+        args.streams, args.host, args.zmq_port
+    );
+
+    // How many images each run had when we last reported it, and whether they were good
+    let mut reported = BTreeMap::<u32, (usize, bool)>::new();
+    loop {
+        // Before looking at the results, so that the last look is at all of them
+        let finished = threads.iter().all(|(_, t)| t.is_finished());
+        let ended;
+        (ended, threads) = threads.into_iter().partition(|(_, t)| t.is_finished());
+        for (i, t) in ended {
+            let result = t.join().expect("a checking thread panicked");
+            result.with_context(|| format!("stream {i}"))?;
+        }
+
+        let streams: Vec<_> = streams.iter().map(|s| s.lock().unwrap()).collect();
+        let ids: BTreeSet<u32> = streams.iter().flat_map(|s| s.keys().copied()).collect();
+        for id in ids {
+            let run: Vec<&Seen> = streams.iter().filter_map(|s| s.get(&id)).collect();
+            let images = run.iter().map(|s| s.indices.len()).sum();
+            let last = run.iter().filter_map(|s| s.last).max();
+            let quiet = last.is_some_and(|t| t.elapsed() > RUN_OVER);
+            let is_new = reported.get(&id).is_none_or(|(n, _)| *n != images);
+            if is_new && (quiet || finished) {
+                reported.insert(id, (images, report(id, &run)));
             }
-            Err(e) => bail!("stream {i}: {e}"),
         }
-    }
-    let mut good = !runs.is_empty();
-    for (run, streams) in &runs {
-        let sum = |f: fn(&Seen) -> u64| streams.iter().map(f).sum::<u64>();
-        let first = streams.iter().filter_map(|s| s.indices.first()).min();
-        let last = streams.iter().filter_map(|s| s.indices.last()).max();
-        println!(
-            "run {run}: {} streams, {} images (index {}-{}), {} repeated, {} corrected, {:.2} GB; checked {}: {} corrupt, {} packets missing",
-            streams.len(),
-            sum(|s| s.indices.len() as u64),
-            first.unwrap_or(&0),
-            last.unwrap_or(&0),
-            sum(|s| s.repeated),
-            sum(|s| s.corrected),
-            sum(|s| s.bytes) as f64 / 1e9,
-            sum(|s| s.verified),
-            sum(|s| s.corrupt),
-            sum(|s| s.packets_missing),
-        );
-        good &= sum(|s| s.corrupt + s.repeated) == 0;
-        let positions: BTreeSet<_> = streams.iter().flat_map(|s| &s.positions).collect();
-        if positions.len() != streams.len() || streams.iter().any(|s| s.positions.len() != 1) {
-            println!("run {run}: streams moved, or are from the same place");
-            good = false;
+        drop(streams);
+        if finished {
+            break;
         }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    if !good {
+    if reported.is_empty() || reported.values().any(|(_, good)| !good) {
         bail!("no images, or bad images");
     }
     Ok(())
+}
+
+/// Print what became of a run. Returns whether it was good.
+fn report(run: u32, streams: &[&Seen]) -> bool {
+    let sum = |f: fn(&Seen) -> u64| streams.iter().map(|s| f(s)).sum::<u64>();
+    let first = streams.iter().filter_map(|s| s.indices.first()).min();
+    let last = streams.iter().filter_map(|s| s.indices.last()).max();
+    println!(
+        "run {run}: {} streams, {} images (index {}-{}), {} repeated, {} corrected, {:.2} GB; checked {}: {} corrupt, {} packets missing",
+        streams.len(),
+        sum(|s| s.indices.len() as u64),
+        first.unwrap_or(&0),
+        last.unwrap_or(&0),
+        sum(|s| s.repeated),
+        sum(|s| s.corrected),
+        sum(|s| s.bytes) as f64 / 1e9,
+        sum(|s| s.verified),
+        sum(|s| s.corrupt),
+        sum(|s| s.packets_missing),
+    );
+    let positions: BTreeSet<_> = streams.iter().flat_map(|s| &s.positions).collect();
+    let moved = positions.len() != streams.len() || streams.iter().any(|s| s.positions.len() != 1);
+    if moved {
+        println!("run {run}: streams moved, or are from the same place");
+    }
+    !moved && sum(|s| s.corrupt + s.repeated) == 0
 }
