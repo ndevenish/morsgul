@@ -609,6 +609,10 @@ impl RdmaRing {
     pub fn slots(&self) -> usize {
         self.slots
     }
+    /// Slots that hold packets we have polled and not released yet
+    pub fn in_use(&self) -> u64 {
+        self.polled - self.released
+    }
     pub fn polled(&self) -> u64 {
         self.polled
     }

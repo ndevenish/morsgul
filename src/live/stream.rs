@@ -85,6 +85,56 @@ pub struct StreamStats {
     pub duplicate_packets: u64,
     /// How few spare output buffers there were at the worst time
     pub fewest_spare: usize,
+    /// How full the ring got, from 0 to 1. Packets are lost when it is full.
+    pub fullest_ring: f32,
+    /// The longest that this thread was away from the ring, doing something else
+    pub longest_gap: Duration,
+    /// Time spent on packets and images, and not only on looking for them
+    pub working: Duration,
+    /// Time from the end of the run until ready for the next one
+    pub ending: Duration,
+}
+
+/// Keeps track of how well a thread keeps up with its ring
+struct Pace {
+    slots: f32,
+    /// When we last looked at the ring, and whether there was anything to do
+    last: Instant,
+    worked: bool,
+    /// Packets taken without having caught up, and the slots in use before those
+    backlog: u64,
+    in_use: u64,
+}
+
+impl Pace {
+    fn new(slots: usize) -> Self {
+        Pace {
+            slots: slots as f32,
+            last: Instant::now(),
+            worked: false,
+            backlog: 0,
+            in_use: 0,
+        }
+    }
+
+    /// We have just taken `n` packets from the ring, and now `in_use` slots are in use
+    fn polled(&mut self, n: usize, in_use: u64, now: Instant, stats: &mut StreamStats) {
+        let away = now - self.last;
+        self.last = now;
+        stats.longest_gap = stats.longest_gap.max(away);
+        if self.worked {
+            stats.working += away;
+        }
+        if self.backlog == 0 {
+            self.in_use = in_use - n as u64;
+        }
+        self.backlog += n as u64;
+        let used = (self.in_use + self.backlog) as f32 / self.slots;
+        stats.fullest_ring = stats.fullest_ring.max(used);
+        if n < POLL_BATCH {
+            self.backlog = 0; // caught up
+        }
+    }
 }
 
 /// Everything that lives on the GPU for one stream. Creating it loads CUDA
@@ -406,7 +456,9 @@ impl Images<'_> {
     }
 
     /// Pass on what the GPU has finished. Never waits.
-    fn collect(&mut self) -> io::Result<()> {
+    /// Returns the number of images.
+    fn collect(&mut self) -> io::Result<usize> {
+        let before = self.pending.len();
         while let Some(oldest) = self.pending.front() {
             if !oldest.done.try_is_complete().map_err(err)? {
                 break;
@@ -422,7 +474,7 @@ impl Images<'_> {
             });
             sent.map_err(|_| io::Error::other("the output thread has stopped"))?;
         }
-        Ok(())
+        Ok(before - self.pending.len())
     }
 }
 
@@ -467,10 +519,13 @@ pub fn receive(
     let mut exposure = Duration::ZERO;
 
     let mut slots = [0u64; POLL_BATCH];
+    let mut pace = Pace::new(assembler.ring().slots());
     let mut poll_until_stopped = || -> Result<()> {
         while !stop.load(Relaxed) {
             let n = assembler.ring_mut().poll(&mut slots)?;
             let now = Instant::now();
+            let in_use = assembler.ring().in_use();
+            pace.polled(n, in_use, now, &mut images.borrow_mut().stats);
             for &k in &slots[..n] {
                 let header = *assembler.ring().header(k);
                 if !header.is_valid() {
@@ -506,7 +561,8 @@ pub fn receive(
                 }
             }
             assembler.process(&mut sink)?;
-            images.borrow_mut().collect()?;
+            let collected = images.borrow_mut().collect()?;
+            pace.worked = n > 0 || collected > 0;
             if n == 0 && membership.run().is_none() {
                 images.borrow_mut().calibrator.idle()?;
             }
@@ -546,6 +602,7 @@ fn end_run(
     if membership.run().is_none() {
         return Ok(());
     }
+    let start = Instant::now();
     assembler.end_acquisition(&mut |f| images.borrow_mut().process(f))?;
     let mut images = images.borrow_mut();
     // The assembler waited for its own events, which come after ours
@@ -560,6 +617,7 @@ fn end_run(
         bad_packets: now.bad_packets - before.bad_packets,
         late_packets: now.late_packets - before.late_packets,
         duplicate_packets: now.duplicate_packets - before.duplicate_packets,
+        ending: start.elapsed(),
         ..images.stats
     };
     *before = now;

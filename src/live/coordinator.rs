@@ -26,7 +26,10 @@ pub enum Event {
     /// A stream has a packet from this run
     Started { run: Arc<Run> },
     /// A stream has received all it is going to of this run
-    Received { run: Arc<Run>, received: Received },
+    Received {
+        run: Arc<Run>,
+        received: Box<Received>,
+    },
     /// A stream has sent on all it is going to of this run
     Sent { run: Arc<Run>, stats: OutputStats },
     /// A thread has failed, so we cannot go on
@@ -166,7 +169,7 @@ impl Coordinator {
         record.last_event = Instant::now();
         match event {
             Event::Started { .. } => record.joined += 1,
-            Event::Received { received, .. } => record.received.push(received),
+            Event::Received { received, .. } => record.received.push(*received),
             Event::Sent { stats, .. } => record.sent.push(stats),
             Event::Failed { .. } => (),
         }
@@ -313,6 +316,13 @@ impl Coordinator {
                     nic.netdev
                 ));
             }
+        }
+        let fullest = fullest_ring(received);
+        if fullest > 0.5 {
+            status.warnings.push(format!(
+                "a receive ring got {:.0}% full: packets are lost at 100%",
+                fullest * 100.0
+            ));
         }
         for (what, n) in [
             ("missing", sum(|s| s.packets_missing)),
@@ -498,7 +508,26 @@ impl Coordinator {
                 .min()
                 .unwrap_or(0),
         );
+        let longest = |f: fn(&StreamStats) -> Duration| {
+            let longest = received.iter().map(|r| f(&r.stats)).max();
+            longest.unwrap_or_default().as_secs_f64() * 1e3
+        };
+        let working = received.iter().map(|r| r.stats.working).sum::<Duration>();
+        info!(
+            "Run {}: receiving took {:.2} s of work for each stream. Fullest ring {:.1}%, longest gap {:.2} ms, slowest to finish {:.2} ms",
+            run.id,
+            working.as_secs_f64() / received.len().max(1) as f64,
+            fullest_ring(received) * 100.0,
+            longest(|s| s.longest_gap),
+            longest(|s| s.ending),
+        );
     }
+}
+
+/// Of any stream, from 0 to 1
+fn fullest_ring(received: &[Received]) -> f32 {
+    let rings = received.iter().map(|r| r.stats.fullest_ring);
+    rings.fold(0.0, f32::max)
 }
 
 fn announce(run: &Run) {

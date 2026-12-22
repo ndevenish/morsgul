@@ -314,11 +314,11 @@ fn main() -> Result<()> {
                             |run, stats, module| {
                                 let _ = events.send(Event::Received {
                                     run: run.clone(),
-                                    received: Received {
+                                    received: Box::new(Received {
                                         stream: i,
                                         stats,
                                         module,
-                                    },
+                                    }),
                                 });
                             },
                         )
