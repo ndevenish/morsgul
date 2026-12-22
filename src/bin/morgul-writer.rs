@@ -1,3 +1,4 @@
+use morsgul::pvs::DEFAULT_WRITER_PREFIX;
 use std::{
     io::Write,
     num::NonZeroU16,
@@ -26,8 +27,6 @@ use tokio::runtime::Runtime;
 use tracing::{debug, error, info, level_filters::LevelFilter, warn};
 use tracing_subscriber::fmt::time::LocalTime;
 
-const DEFAULT_PREFIX: &str = "BL24I-JUNGFRAU:FD:";
-
 #[derive(Parser, Debug)]
 struct Args {
     /// The ZeroMQ connection string, including port
@@ -44,7 +43,7 @@ struct Args {
     #[clap(short, action = clap::ArgAction::Count)]
     verbose: u8,
     /// Prefix for PV exposed via epics
-    #[clap(default_value = DEFAULT_PREFIX)]
+    #[clap(default_value = DEFAULT_WRITER_PREFIX)]
     pv_prefix: String,
 }
 

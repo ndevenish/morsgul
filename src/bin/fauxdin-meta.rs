@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use clap::Parser;
 use colored::Colorize;
 use epicars::{ServerBuilder, ServerEvent, providers::IntercomProvider};
+use morsgul::pvs::{MetaPv, MetaPvOptions, RunMode};
 use time::macros::format_description;
 use tokio::{select, sync::broadcast::error::RecvError};
 use tracing::{info, level_filters::LevelFilter};
@@ -15,6 +16,8 @@ struct Options {
     /// Show debug output
     #[clap(short, action = clap::ArgAction::Count)]
     verbose: u8,
+    #[command(flatten)]
+    pvs: MetaPvOptions,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 1)]
@@ -33,36 +36,52 @@ async fn main() {
         .with_level(opts.verbose != 0)
         .init();
 
+    let pvs = &opts.pvs;
     let mut provider = IntercomProvider::new();
 
     let _pv_path = provider
-        .build_pv("BL24I-JUNGFRAU-META:FD:FilePath", String::new())
+        .build_pv(&pvs.name(MetaPv::FilePath), String::new())
         .minimum_length(128)
         .rbv(true)
         .build()
         .unwrap();
     let _pv_name = provider
-        .build_pv("BL24I-JUNGFRAU-META:FD:FileName", String::new())
+        .build_pv(&pvs.name(MetaPv::FileName), String::new())
         .rbv(true)
         .minimum_length(128)
         .build()
         .unwrap();
     let _pv_count = provider
-        .build_pv("BL24I-JUNGFRAU-META:FD:NumCapture", 0i32)
+        .build_pv(&pvs.name(MetaPv::NumCapture), 0i32)
         .rbv(true)
         .build()
         .unwrap();
     let _pv_count_captured = provider
-        .build_pv("BL24I-JUNGFRAU-META:FD:NumCaptured", 0i32)
+        .build_pv(&pvs.name(MetaPv::NumCaptured), 0i32)
         .build()
         .unwrap();
     let _pv_subfolder = provider
-        .build_pv("BL24I-JUNGFRAU-META:FD:Subfolder", 0i8)
+        .build_pv(&pvs.name(MetaPv::Subfolder), 0i8)
         .rbv(true)
         .build()
         .unwrap();
     let _pv_ready = provider
-        .build_pv("BL24I-JUNGFRAU-META:FD:Ready", 0i8)
+        .build_pv(&pvs.name(MetaPv::Ready), 0i8)
+        .rbv(true)
+        .build()
+        .unwrap();
+    let _pv_run_mode = provider
+        .build_pv(&pvs.name(MetaPv::RunMode), RunMode::Normal as i32)
+        .rbv(true)
+        .build()
+        .unwrap();
+    let _pv_pedestal_frames = provider
+        .build_pv(&pvs.name(MetaPv::PedestalFrames), 0i32)
+        .rbv(true)
+        .build()
+        .unwrap();
+    let _pv_pedestal_loops = provider
+        .build_pv(&pvs.name(MetaPv::PedestalLoops), 0i32)
         .rbv(true)
         .build()
         .unwrap();

@@ -1,6 +1,7 @@
 use clap::Parser;
 use epicars::client::Watcher;
 use itertools::multizip;
+use morsgul::pvs::{MetaPv, MetaPvOptions};
 use morsgul::utils::{SlsDetectorHeader, SlsDetectorType, get_interface_addreses_with_prefix};
 use nix::errno::Errno;
 use nix::sys::socket::{
@@ -49,6 +50,8 @@ impl std::fmt::Debug for ReceiveImage {
 struct Args {
     #[arg(long, short, default_value = "30000")]
     udp_port: u16,
+    #[command(flatten)]
+    pvs: MetaPvOptions,
     // #[arg(default_value = "36")]
     // listeners: u16,
 }
@@ -356,7 +359,7 @@ fn main() {
     // let client = epicars::Client::new().unw
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let client = runtime.block_on(epicars::Client::new()).unwrap();
-    let num_frames = client.watch::<i32>("BL24I-JUNGFRAU-META:FD:NumCapture");
+    let num_frames = client.watch::<i32>(&args.pvs.name(MetaPv::NumCapture));
 
     // let client = tokio::task::spawn_blocking({ epicars::Client::new() });
     let mut threads = Vec::new();

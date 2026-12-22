@@ -102,6 +102,7 @@ morsgul/
   rxring/               from rxproto-rs; packet tracking, CPU assembler, test patterns
   rxverbs/              from rxproto-rs; NIC ring, GPU assembler, probes, benchmarks
   morgul-gpu/           new: kernels (.cu to PTX), gain maps, pedestal library
+  src/pvs.rs            every PV name, and the run modes
   src/utils.rs          kept; its SlsDetectorHeader is replaced by rxring's
   src/live/             new: settings, stream, output, coordinator
   src/bin/morgul-live.rs     rewritten: arguments and startup only
@@ -150,9 +151,14 @@ ring, or write a `SlotSource` that reads a socket (optional).
 | Setting | PV |
 |---|---|
 | Expected images | `NumCapture` (exists) |
-| Run mode: normal, raw or pedestal | new |
-| Pedestal frames, pedestal loops | new |
+| Run mode: 0 normal, 1 raw, 2 pedestal | `RunMode` (new) |
+| Pedestal frames, pedestal loops | `PedestalFrames`, `PedestalLoops` (new) |
 | Wavelength | `BL24I-MO-DCM-01:WAVELENGTH.RBV` (exists) |
+
+All but the wavelength start with `BL24I-JUNGFRAU-META:FD:`. The names are only in
+`src/pvs.rs`, and are provisional. The prefix can be changed with `--meta-prefix` or
+`MORGUL_META_PREFIX`; use a test prefix when running `fauxdin-meta` on a beamline network, so
+that it does not answer for the real IOC.
 
 All are monitored (`Client::watch`), so the values are already in memory when a
 packet lands. There is no "ready to trigger" handshake.
@@ -329,6 +335,6 @@ The writer bugs below can be fixed at any point, but before step 5.
 - Does the detector's frame counter restart each run?
 - Is there enough CPU? 36 polling threads use half of the 72 cores. At 400 Gb/s, LZ4 on
   the other 36 needs about 1.4 GB/s per core.
-- Names for the new PVs, and which IOC serves them.
+- Which IOC serves the new PVs (names agreed for now, see "Run settings").
 - Switch MAC learning: static entries, or periodic announcements by the receiver.
   Blocked on switch access; see `../rxproto/PLAN.md`.
