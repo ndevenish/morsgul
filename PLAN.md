@@ -302,6 +302,13 @@ no harm **provided their slots are zeroed** (see step 2).
    - Receive threads should be busy all the time, so 13.6 cores rather than 18 means they
      are sometimes blocked, probably on a lock in the CUDA driver. Watch this with 36 streams.
      Creating fewer events (two per image now) is the first thing to try.
+   - Receive threads poll all the time, whatever the data rate, so count a whole core for
+     each. One thread serving two or more streams could free many of them; needs testing for
+     loss at full rate.
+   - Of the 9.7 output cores, at most 3.8 are LZ4 and 1.2 the ZMQ send calls (elapsed time in
+     those threads). The rest is not broken down: probably ZMQ's own threads copying to TCP.
+     Measure that before optimising. The writer's stand-in was on the same host, so this
+     was over loopback.
    - Compressed images are byte for byte those of the C bitshuffle library.
    - Tested on the NIC: lost and swapped packets; five runs 0.1 s apart with the frame
      counter restarting; single-image runs; `NumCapture` too low (the extra images are kept,
