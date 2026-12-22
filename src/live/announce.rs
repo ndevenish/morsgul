@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use pnet::datalink;
 use pnet::ipnetwork::IpNetwork;
 use socket2::Socket;
+use tokio::runtime::Handle;
 use tracing::{info, warn};
 
 use crate::utils::raw_socket_on;
@@ -65,20 +66,33 @@ fn announce(netdev: &str) -> Result<()> {
     Ok(())
 }
 
+/// Announce these interfaces now, and then every INTERVAL for as long as the runtime lasts
+pub fn start(runtime: &Handle, netdevs: &[String]) {
+    let mut announcer = Announcer::new(netdevs);
+    // Before returning, so that the switch knows before any packets are expected
+    announcer.announce();
+    runtime.spawn(async move {
+        loop {
+            tokio::time::sleep(INTERVAL).await;
+            announcer.announce();
+        }
+    });
+}
+
 /// Announces interfaces, and logs when that starts or stops working
-pub struct Announcer {
+struct Announcer {
     /// Each interface, and whether the last attempt failed
     netdevs: Vec<(String, bool)>,
 }
 
 impl Announcer {
-    pub fn new(netdevs: &[String]) -> Self {
+    fn new(netdevs: &[String]) -> Self {
         Announcer {
             netdevs: netdevs.iter().map(|n| (n.clone(), false)).collect(),
         }
     }
 
-    pub fn announce(&mut self) {
+    fn announce(&mut self) {
         for (netdev, failed) in &mut self.netdevs {
             let result = announce(netdev);
             let failed_before = std::mem::replace(failed, result.is_err());
@@ -91,14 +105,6 @@ impl Announcer {
                 ),
                 Err(_) => (),
             }
-        }
-    }
-
-    /// Announce every INTERVAL, for ever
-    pub async fn run(mut self) {
-        loop {
-            tokio::time::sleep(INTERVAL).await;
-            self.announce();
         }
     }
 }

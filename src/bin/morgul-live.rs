@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use morgul_gpu::gains;
-use morsgul::live::announce::Announcer;
+use morsgul::live::announce;
 use morsgul::live::calibration::{Gains, PedestalLibrary};
 use morsgul::live::coordinator::{Coordinator, Event, Layout, Received};
 use morsgul::live::output::{self, HostImage, OutputConfig};
@@ -343,9 +343,7 @@ fn main() -> Result<()> {
     drop(events);
     ready.wait();
     if !failed_setup.load(Relaxed) {
-        let mut announcer = Announcer::new(&netdevs);
-        announcer.announce();
-        runtime.spawn(announcer.run());
+        announce::start(runtime.handle(), &netdevs);
         info!(
             "Receiving {streams} streams on {}, UDP ports {}-{}, {}. Sending from ports {}-{}",
             netdevs.join(", "),
