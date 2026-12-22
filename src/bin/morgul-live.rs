@@ -48,19 +48,19 @@ struct Args {
     zmq_port: u16,
     #[arg(long, value_enum, default_value_t = Detector::Jf9m)]
     detector: Detector,
-    /// Sleep until packets arrive, instead of using all of a core for each stream.
-    /// Threads are then not tied to cores, which copes best with a busy machine.
+    /// Use all of a core for each stream, looking for packets, instead of sleeping until
+    /// they arrive. Loses images if other programs want those cores.
     #[arg(long)]
-    sleep: bool,
-    /// Without --sleep: core for the first receive thread, which it uses all of. The
-    /// others follow it.
-    #[arg(long, default_value_t = 0)]
+    poll: bool,
+    /// With --poll: core for the first receive thread. The others follow it.
+    #[arg(long, default_value_t = 0, requires = "poll")]
     first_core: usize,
-    /// Packets each stream's receive ring holds. A multiple of 64.
-    #[arg(long, default_value_t = 4096)]
+    /// Packets each stream's receive ring holds, in GPU memory (8 KiB each). A multiple
+    /// of 64. The default holds 107 ms at 2.4 kHz.
+    #[arg(long, default_value_t = 16384)]
     slots: usize,
-    /// Images each stream can hold while they wait to be compressed
-    #[arg(long, default_value_t = 64)]
+    /// Images each stream can hold while they wait to be compressed (512 KiB each)
+    #[arg(long, default_value_t = 1024)]
     buffers: usize,
     /// Compressed images each stream can queue for the writer
     #[arg(long, default_value_t = 10000)]
@@ -170,9 +170,10 @@ fn main() -> Result<()> {
     // Receive threads that poll get a core each, and everything else stays off those
     let allowed = sched_getaffinity(Pid::from_raw(0))?;
     let is_allowed = |c: usize| c < CpuSet::count() && allowed.is_set(c).unwrap_or(false);
-    let receive_cores = match args.sleep {
-        true => 0..0,
-        false => args.first_core..args.first_core + streams,
+    let receive_cores = match args.poll {
+        true => args.first_core..args.first_core + streams,
+        // Pinning threads that sleep makes them worse at coping with a busy machine
+        false => 0..0,
     };
     if let Some(core) = receive_cores.clone().find(|c| !is_allowed(*c)) {
         bail!("receiving needs cores {receive_cores:?}, but core {core} is not available");
@@ -251,7 +252,7 @@ fn main() -> Result<()> {
             slots: args.slots,
             mirrored: false,
             payload_cuda: true,
-            can_sleep: args.sleep,
+            can_sleep: !args.poll,
             ..Default::default()
         };
         let output_config = OutputConfig {
@@ -317,7 +318,7 @@ fn main() -> Result<()> {
                             returned,
                             to_output,
                             &stream_progress,
-                            args.sleep,
+                            !args.poll,
                             &stop,
                             |run| {
                                 let run = run.clone();

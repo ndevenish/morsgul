@@ -371,20 +371,20 @@ no harm **provided their slots are zeroed** (see step 2).
      They are now reused (`EventPool`), and the threads are never blocked. Do not create or
      destroy CUDA objects while receiving.
    - **Polling or sleeping.** Only about 3% of a polling thread's time is work: one core's
-     worth for all 36 streams. With `--sleep` the NIC wakes a thread after 64 packets or
-     100 us. All 36 streams at 1 kHz, measured 2026-12-22:
+     worth for all 36 streams. By default the NIC now wakes a thread after 64 packets
+     or 100 us instead (`--poll` for the old way). All 36 streams at 1 kHz, measured 2026-12-22:
 
      | | Receive cores | Fullest ring, quiet machine | Machine with 72 busy loops |
      |---|---|---|---|
      | Poll, a core each | 36 | 3% | lost whole images on every stream |
      | Sleep, a core each | 2.1 | 8% | ring 69% full, some images dropped |
      | Sleep, 6 shared cores | 2.6 | 5% | ring full, 320 packets lost |
-     | Sleep, any core (`--sleep`) | 2.4 | 5% | rings 20-37% full, nothing lost in 5 runs |
+     | Sleep, any core (the default) | 2.4 | 5% | rings 20-37% full, nothing lost in 5 runs |
 
      So threads that sleep should not be pinned. Real-time priority made it worse: threads
      stopped for up to 1.4 s, probably waiting for a CUDA lock held by a thread that could
      not run.
-   - One thread for several streams is not needed with `--sleep`, and has a risk: it takes
+   - One thread for several streams is not needed when they sleep, and has a risk: it takes
      20-45 ms to finish a pedestal run, and a ring only holds 64 ms at 1 kHz.
 5. **Compare with C++, then real hardware.** Run the same raw frames through both and
    require identical output. Then one real module, then all 18. Needs the switch fix.
@@ -413,8 +413,6 @@ both were fixed on 2026-12-22. Do not mix pedestals and data from before and aft
 - Does `daq_info` show forced gain image by image in pedestal mode? Record the headers of
   one short pedestal run.
 - Does the detector's frame counter restart each run?
-- Should `--sleep` be the default for `morgul-live`? Everything measured so far is in its
-  favour (step 4), but only with simulated data.
 - Which IOC serves the new PVs (names agreed for now, see "Run settings"). Is
   `BL24I-JUNGFRAU:LIVE:` right for the status PVs?
 - Switch MAC learning: static entries, or periodic announcements by the receiver.
