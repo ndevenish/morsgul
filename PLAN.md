@@ -435,6 +435,12 @@ no harm **provided their slots are zeroed** (see step 2).
    - With exposure and period both 1 ms, the images came every 1.0025 ms, not 1 ms: the
      detector stretches the period if the exposure does not fit.
    - Raw dark images with the chips on compress only 1.4 times: 13.5 GB/s at 1 kHz.
+   - **First corrected images from the 9M, 2026-12-22.** 1000 dark images at 1 ms, 36 streams, all
+     there and all corrected: 99.98% of pixels are zero. Of 9.4 million pixels, 1060 are not zero in
+     more than half of the images and 5335 in more than 5%; the rest, 0.0015% of the time.
+     Negative values are cut to zero, so this does not show noise or drift: that needs raw images.
+   - 1835 pixels have no gain 0 pedestal, 1113 of them in or near one corner of M578 half 1. They come
+     out as 0, like a real pixel without counts, so they need to be in the mask.
    - The detector numbers its modules along each row. We had assumed down each column, but
      only in checks and in the test sender. The receiver now takes the position of each stream
      from the headers, and reports an error if it changes or two streams have the same one.
