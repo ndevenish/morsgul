@@ -356,6 +356,8 @@ no harm **provided their slots are zeroed** (see step 2).
      7200 of those checked are correct.
    - Pedestals are kept for each exposure time, but the file only holds the last. It has C++
      morgul's format, but its own name: `/dev/shm/morgul-live-pedestals.h5`.
+   - A missing module or image never stops a run. An image with packets missing counts as a
+     missing one: it is not sent, or used for pedestals. All of these are logged as errors.
    - In Normal mode, an image that cannot be corrected (no pedestals, gain map or wavelength)
      is not sent, so that nobody mistakes it for corrected data. C++ does the same.
    - **Cost of all 36 streams**, measured 2026-12-22 on two ports with every image corrected.
@@ -444,6 +446,9 @@ both were fixed on 2026-12-22. Do not mix pedestals and data from before and aft
 
 ## Open questions
 
+- **Undecided:** when a half module fails a pedestal run, its images are corrected with its
+  older pedestals, with an error for every run. Is that right, or should nothing be sent
+  from it until it has good ones?
 - Which IOC serves the new PVs (names agreed for now, see "Run settings"). Is
   `BL24I-JUNGFRAU:LIVE:` right for the status PVs?
 - Static MAC entries on the switch, which is blocked on access to it (`../rxproto/PLAN.md`).

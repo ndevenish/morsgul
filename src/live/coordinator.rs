@@ -362,6 +362,18 @@ impl Coordinator {
                 .errors
                 .push(format!("{missing} whole images missing from {which}"));
         }
+        let incomplete = received.iter().filter(|r| r.stats.incomplete_images > 0);
+        let modules: Vec<_> = incomplete
+            .map(|r| self.name(r.module.half_module))
+            .collect();
+        if !modules.is_empty() {
+            status.errors.push(format!(
+                "{} images not sent, with {} packets missing, from {}",
+                sum(|s| s.incomplete_images),
+                sum(|s| s.packets_missing),
+                self.which(&modules)
+            ));
+        }
         let silent: Vec<_> = (0..self.progress.len())
             .filter(|i| received.iter().all(|r| r.stream != *i))
             .collect();
@@ -408,7 +420,6 @@ impl Coordinator {
             ));
         }
         for (what, n) in [
-            ("missing", sum(|s| s.packets_missing)),
             ("malformed", sum(|s| s.bad_packets)),
             ("late", sum(|s| s.late_packets)),
             ("repeated", sum(|s| s.duplicate_packets)),

@@ -82,6 +82,7 @@ const WAIT_IDLE: Duration = Duration::from_millis(50);
 pub struct StreamStats {
     /// Images received, complete or not
     pub images: u64,
+    /// Images with packets missing. These are not sent or used.
     pub incomplete_images: u64,
     /// Images beyond the number expected
     pub extra_images: u64,
@@ -467,6 +468,11 @@ impl Images<'_> {
         self.stats.packets_missing += missing as u64;
         self.progress.images.store(self.stats.images, Relaxed);
         self.complete |= missing == 0 && index + 1 == expected;
+
+        // The gaps would look like pixels without any counts, in images and in pedestals
+        if missing > 0 {
+            return Ok(());
+        }
 
         // Even if we have to drop the image, it should count towards the pedestals
         let Some((data, corrected)) = self.calibrator.image(f, index)? else {
