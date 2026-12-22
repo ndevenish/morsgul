@@ -107,7 +107,8 @@ morsgul/
   src/bin/morgul-live.rs     rewritten: arguments and startup only
   src/bin/morgul-writer.rs   kept, with bug fixes
   src/bin/fauxdin-meta.rs    kept; new PVs added for testing
-  src/bin/deluge*.rs         kept
+  src/bin/deluge.rs          kept; takes over the job of rxproto's tx_probe
+  src/bin/deluge-trigger.rs  kept; the trigger gains a run mode
 ```
 
 What stays from today's 1,800 or so lines (without epicars): everything except
@@ -115,9 +116,26 @@ What stays from today's 1,800 or so lines (without epicars): everything except
 pinning, thread priority, the `Starting`/`ImageReceived`/`Ended` events and the
 coordinator loop. The socket code, packet loop and image buffers go.
 
-`deluge` sends over ordinary UDP, but the new receiver needs an RDMA-capable NIC. To
-test without one, use `rxring`'s software ring, or write a `SlotSource` that reads a
-socket (optional).
+### Test sender
+
+`deluge` becomes the only sender we need, by porting `../rxproto/tools/tx_probe.cpp` into
+it. `tx_probe` stays in rxproto as the C++ reference.
+
+- **Send whole Ethernet frames** (`AF_PACKET`, `sendmmsg`), as `tx_probe` does. Ordinary UDP
+  between two addresses on this host goes through loopback and never reaches the NIC, so
+  an RDMA ring would not see it. Needs `CAP_NET_RAW`.
+- **Fast mode:** prebuilt packets, one pinned thread per stream. The C++ version fills a
+  100 Gb/s port with 9 streams.
+- **Loss and reordering mode:** use `rxring::scenario`, already identical to the C++ one, so
+  hardware results can be compared with the software model.
+- **Valid headers and data:** use `rxring::pattern`; set row and column per stream.
+- **Pedestal mode (new):** F and L, with matching `daq_info` bits and pixel gain bits, and
+  options to lose the first image or a forced image. This tests our handling, not whether
+  the real detector sets those bits.
+- **Keep** the broadcast trigger, so one command starts all senders.
+
+This still needs an RDMA-capable NIC at the receiver. Without one, use `rxring`'s software
+ring, or write a `SlotSource` that reads a socket (optional).
 
 ## Run settings
 
@@ -236,7 +254,9 @@ no harm **provided their slots are zeroed** (see step 2).
 1. **Workspace.** Bring in `rxring` and `rxverbs` with their tests. Commit the epicars
    submodule pointer (the checkout is 8 commits ahead of the pinned one). Drop the
    unused `cuda_std` and `strfmt`.
-   *Done when* a fresh clone builds and the tests pass.
+   Port `tx_probe` into `deluge` (see "Test sender"); its pedestal mode can wait for step 4.
+   *Done when* a fresh clone builds, the tests pass, and `rx-probe` gives the same summary
+   for `deluge` as for `tx_probe`, at line rate and with loss and reordering.
 2. **Assembler on GPU memory.** Today it cannot drive a GPU ring: `contiguous()` returns
    `None`, so every frame goes to the CPU repair path, which panics. Make it output slot
    positions, a packet mask and the frame's `daq_info`. In-order frames are used in place; others, including
@@ -282,6 +302,12 @@ The writer bugs below can be fixed at any point, but before step 5.
 - 244-259: a malformed packet panics the stream's thread, and nothing notices.
 - 167, 241: the header is read from a buffer that is not guaranteed to be aligned.
 - 175: the acquisition number is read before the coordinator increments it.
+
+`src/bin/deluge.rs`:
+
+- Line 44: the header is all zeroes apart from the frame and packet numbers, so its detector
+  type and version are invalid. `morgul-live` panics on it and `rxring` rejects it.
+- Lines 118, 122-123: it starts 4 streams per interface; the receiver expects 9.
 
 ## Open questions
 
