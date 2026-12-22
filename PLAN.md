@@ -218,7 +218,8 @@ image. Check with a recorded pedestal run before relying on them.
 
 At the freeze:
 
-1. `NumCapture == 2 * F * L`, with F and L both at least 1.
+1. `NumCapture == 2 * F * L`, with F at least 2 (or there is nothing
+   for G0) and L at least 1.
 
 During the run, per stream, from the headers:
 
@@ -254,6 +255,12 @@ information: most pixels in a forced image should report that gain.
   - Otherwise register the streams that pass. One that fails, or sent nothing, keeps its old
     pedestals, marked as outdated. Every later run that uses them logs an error naming the
     module. A module with no pedestals at all is sent on raw, also with an error.
+- **Tell the control system.** `morgul-live` serves status PVs, as well as logging errors:
+  modules that sent nothing in the last run, modules on outdated or missing pedestals, and a
+  one-line status of the last run, with an alarm severity if epicars can send one.
+- **Which check counts:** the pixels' own gain bits, as the header bits are not verified on the
+  real detector. If the headers do have the bits and disagree, the module fails too. If no
+  stream's headers have them, only warn. One dead chip in four does not fail a module.
 - **Always write the raw images**, whatever the checks say.
 
 | Declared | Headers show | Action |

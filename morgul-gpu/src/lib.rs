@@ -2,7 +2,10 @@
 //! kernels, then compression on the CPU.
 
 mod compress;
+mod correct;
 mod decompress;
+pub mod gains;
+pub mod pedestals;
 
 use std::io;
 use std::sync::Arc;
@@ -13,7 +16,13 @@ use rxverbs::cuda::cudarc::nvrtc::Ptx;
 use rxverbs::cuda::err;
 
 pub use compress::{Compressor, MAX_COMPRESSED_BYTES};
+pub use correct::{Calibration, Correction, PedestalSums};
 pub use decompress::decompress;
+
+/// Pixels in one image of a half module
+pub const PIXELS: usize = FRAME_BYTES / 2;
+/// G0, G1 and G2
+pub const GAIN_MODES: usize = 3;
 
 /// Images are shuffled and compressed in blocks of this many bytes
 pub const BLOCK_BYTES: usize = 8192;
