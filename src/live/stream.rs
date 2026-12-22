@@ -67,6 +67,14 @@ pub struct Module {
     pub header_modes: [u64; 3],
 }
 
+// The longest to sleep without looking, as only packets wake us
+/// While the GPU is working, as its end does not wake us
+const WAIT_FOR_GPU: Duration = Duration::from_millis(1);
+/// During a run, to notice when it ends
+const WAIT_IN_RUN: Duration = Duration::from_millis(5);
+/// Between runs, to notice new pedestals and when to stop
+const WAIT_IDLE: Duration = Duration::from_millis(50);
+
 /// How one stream did in one run
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StreamStats {
@@ -89,6 +97,8 @@ pub struct StreamStats {
     pub fullest_ring: f32,
     /// The longest that this thread was away from the ring, doing something else
     pub longest_gap: Duration,
+    /// Times that it slept
+    pub sleeps: u64,
     /// Time spent on packets and images, and not only on looking for them
     pub working: Duration,
     /// Time from the end of the run until ready for the next one
@@ -101,6 +111,7 @@ struct Pace {
     /// When we last looked at the ring, and whether there was anything to do
     last: Instant,
     worked: bool,
+    slept: Duration,
     /// Packets taken without having caught up, and the slots in use before those
     backlog: u64,
     in_use: u64,
@@ -112,6 +123,7 @@ impl Pace {
             slots: slots as f32,
             last: Instant::now(),
             worked: false,
+            slept: Duration::ZERO,
             backlog: 0,
             in_use: 0,
         }
@@ -119,7 +131,9 @@ impl Pace {
 
     /// We have just taken `n` packets from the ring, and now `in_use` slots are in use
     fn polled(&mut self, n: usize, in_use: u64, now: Instant, stats: &mut StreamStats) {
-        let away = now - self.last;
+        let slept = std::mem::take(&mut self.slept);
+        stats.sleeps += (slept > Duration::ZERO) as u64;
+        let away = (now - self.last).saturating_sub(slept);
         self.last = now;
         stats.longest_gap = stats.longest_gap.max(away);
         if self.worked {
@@ -129,7 +143,8 @@ impl Pace {
             self.in_use = in_use - n as u64;
         }
         self.backlog += n as u64;
-        let used = (self.in_use + self.backlog) as f32 / self.slots;
+        // Too high if slots are freed while catching up, so this errs on the safe side
+        let used = ((self.in_use + self.backlog) as f32 / self.slots).min(1.0);
         stats.fullest_ring = stats.fullest_ring.max(used);
         if n < POLL_BATCH {
             self.backlog = 0; // caught up
@@ -487,6 +502,7 @@ pub fn receive(
     returned: Receiver<HostImage>,
     output: Sender<Output>,
     progress: &Progress,
+    sleep: bool,
     stop: &AtomicBool,
     started: impl Fn(&Arc<Run>),
     ended: impl Fn(&Arc<Run>, StreamStats, Module),
@@ -519,6 +535,7 @@ pub fn receive(
     let mut exposure = Duration::ZERO;
 
     let mut slots = [0u64; POLL_BATCH];
+    let mut armed = false;
     let mut pace = Pace::new(assembler.ring().slots());
     let mut poll_until_stopped = || -> Result<()> {
         while !stop.load(Relaxed) {
@@ -563,7 +580,7 @@ pub fn receive(
             assembler.process(&mut sink)?;
             let collected = images.borrow_mut().collect()?;
             pace.worked = n > 0 || collected > 0;
-            if n == 0 && membership.run().is_none() {
+            if !pace.worked && membership.run().is_none() {
                 images.borrow_mut().calibrator.idle()?;
             }
             if membership.timed_out(now, exposure, images.borrow().complete) {
@@ -575,6 +592,25 @@ pub fn receive(
                     &ended,
                 )?;
             }
+            if !sleep || pace.worked {
+                continue;
+            }
+            if !armed {
+                // Then look once more, for packets that got in before this
+                assembler.ring_mut().arm()?;
+                armed = true;
+                continue;
+            }
+            let timeout = if assembler.in_flight() > 0 {
+                WAIT_FOR_GPU
+            } else if membership.run().is_some() {
+                WAIT_IN_RUN
+            } else {
+                WAIT_IDLE
+            };
+            let start = Instant::now();
+            armed = !assembler.ring_mut().wait(timeout)?;
+            pace.slept = start.elapsed();
         }
         end_run(
             &mut assembler,

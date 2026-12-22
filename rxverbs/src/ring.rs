@@ -61,7 +61,15 @@ pub struct RdmaConfig {
     /// `payload_device_ptr` and read it on the GPU (or `cuMemcpyDtoH`); the
     /// `SlotSource` payload accessors panic. Headers stay in host memory.
     pub payload_cuda: bool,
+    /// Allow sleeping until packets arrive, with `arm` and `wait`. The NIC then
+    /// interrupts the CPU, but only for a ring that is armed.
+    pub can_sleep: bool,
 }
+
+/// With `can_sleep`: interrupt after this many packets, or this many microseconds if
+/// fewer arrive
+const WAKE_PACKETS: u16 = 64;
+const WAKE_MICROSECONDS: u16 = 100;
 
 impl Default for RdmaConfig {
     fn default() -> Self {
@@ -72,6 +80,7 @@ impl Default for RdmaConfig {
             mirrored: true,
             payload_node: None,
             payload_cuda: false,
+            can_sleep: false,
         }
     }
 }
@@ -148,6 +157,8 @@ pub struct RdmaRing {
 
     ctx: *mut ibv_context,
     pd: *mut ibv_pd,
+    /// With `can_sleep`: where the NIC's interrupts are reported
+    channel: *mut ibv_comp_channel,
     cq: *mut ibv_cq,
     qp: *mut ibv_qp,
     flow: *mut ibv_flow,
@@ -194,6 +205,7 @@ impl RdmaRing {
             cq: null_mut(),
             qp: null_mut(),
             flow: null_mut(),
+            channel: null_mut(),
             payload_mr: null_mut(),
             header_mr: null_mut(),
             cuda_buf: None,
@@ -210,7 +222,7 @@ impl RdmaRing {
         };
         let mac = mac_of(&cfg.netdev)?;
         unsafe {
-            r.open_device()?;
+            r.open_device(cfg)?;
             r.map_memory()?;
             r.create_queue_pair()?;
             r.create_flow(&mac, cfg.udp_port)?;
@@ -219,7 +231,7 @@ impl RdmaRing {
     }
 
     /// Device context, protection domain and completion queue
-    unsafe fn open_device(&mut self) -> io::Result<()> {
+    unsafe fn open_device(&mut self, cfg: &RdmaConfig) -> io::Result<()> {
         unsafe {
             // ibv_get_device_list: every RDMA device on the host
             let mut num = 0;
@@ -247,10 +259,41 @@ impl RdmaRing {
                 return Err(os_err("ibv_alloc_pd"));
             }
             // ibv_create_cq: completion queue with room for one completion per
-            // slot. No completion channel: we busy-poll it.
-            self.cq = ibv_create_cq(self.ctx, self.slots as i32, null_mut(), null_mut(), 0);
+            // slot. Only has a completion channel if we want to sleep on it.
+            let mut vector = 0;
+            if cfg.can_sleep {
+                // ibv_create_comp_channel: a file descriptor that becomes readable
+                // when an armed completion queue gets a completion
+                self.channel = ibv_create_comp_channel(self.ctx);
+                if self.channel.is_null() {
+                    return Err(os_err("ibv_create_comp_channel"));
+                }
+                // Each vector is an interrupt, usually sent to its own core
+                vector = cfg.udp_port as i32 % (*self.ctx).num_comp_vectors.max(1);
+            }
+            self.cq = ibv_create_cq(
+                self.ctx,
+                self.slots as i32,
+                null_mut(),
+                self.channel,
+                vector,
+            );
             if self.cq.is_null() {
                 return Err(os_err("ibv_create_cq"));
+            }
+            if cfg.can_sleep {
+                // ibv_modify_cq: here, not to interrupt for every packet
+                let mut attr = ibv_modify_cq_attr {
+                    attr_mask: ibv_cq_attr_mask::IBV_CQ_ATTR_MODERATE.0,
+                    moderate: ibv_moderate_cq {
+                        cq_count: WAKE_PACKETS,
+                        cq_period: WAKE_MICROSECONDS,
+                    },
+                };
+                let rc = ibv_modify_cq(self.cq, &mut attr);
+                if rc != 0 {
+                    return Err(rc_err("ibv_modify_cq", rc));
+                }
             }
         }
         Ok(())
@@ -609,6 +652,51 @@ impl RdmaRing {
     pub fn slots(&self) -> usize {
         self.slots
     }
+    /// Ask for the next packet to end a `wait`. Packets that are already here do not,
+    /// so `poll` again between this and `wait`.
+    pub fn arm(&mut self) -> io::Result<()> {
+        assert!(!self.channel.is_null(), "not configured with can_sleep");
+        // ibv_req_notify_cq: one notification, for the next completion
+        match unsafe { ibv_req_notify_cq(self.cq, 0) } {
+            0 => Ok(()),
+            rc => Err(rc_err("ibv_req_notify_cq", rc)),
+        }
+    }
+
+    /// Sleep until there are packets, or for `timeout`. True if it was for packets, in
+    /// which case it takes another `arm` to be woken again.
+    pub fn wait(&mut self, timeout: std::time::Duration) -> io::Result<bool> {
+        assert!(!self.channel.is_null(), "not configured with can_sleep");
+        let mut fd = libc::pollfd {
+            fd: unsafe { (*self.channel).fd },
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let limit = libc::timespec {
+            tv_sec: timeout.as_secs() as _,
+            tv_nsec: timeout.subsec_nanos() as _,
+        };
+        match unsafe { libc::ppoll(&mut fd, 1, &limit, ptr::null()) } {
+            0 => return Ok(false),
+            n if n < 0 => {
+                let e = io::Error::last_os_error();
+                return match e.kind() {
+                    io::ErrorKind::Interrupted => Ok(false),
+                    _ => Err(e),
+                };
+            }
+            _ => (),
+        }
+        let (mut cq, mut context) = (null_mut(), null_mut());
+        // ibv_get_cq_event: does not block, as there is something to read. Every event
+        // must be acknowledged before the completion queue can be destroyed.
+        if unsafe { ibv_get_cq_event(self.channel, &mut cq, &mut context) } != 0 {
+            return Err(os_err("ibv_get_cq_event"));
+        }
+        unsafe { ibv_ack_cq_events(cq, 1) };
+        Ok(true)
+    }
+
     /// Slots that hold packets we have polled and not released yet
     pub fn in_use(&self) -> u64 {
         self.polled - self.released
@@ -711,6 +799,9 @@ impl Drop for RdmaRing {
             }
             if !self.cq.is_null() {
                 ibv_destroy_cq(self.cq);
+            }
+            if !self.channel.is_null() {
+                ibv_destroy_comp_channel(self.channel);
             }
             if !self.payload_mr.is_null() {
                 ibv_dereg_mr(self.payload_mr);

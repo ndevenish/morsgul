@@ -48,7 +48,12 @@ struct Args {
     zmq_port: u16,
     #[arg(long, value_enum, default_value_t = Detector::Jf9m)]
     detector: Detector,
-    /// Core for the first receive thread, which it uses all of. The others follow it.
+    /// Sleep until packets arrive, instead of using all of a core for each stream.
+    /// Threads are then not tied to cores, which copes best with a busy machine.
+    #[arg(long)]
+    sleep: bool,
+    /// Without --sleep: core for the first receive thread, which it uses all of. The
+    /// others follow it.
     #[arg(long, default_value_t = 0)]
     first_core: usize,
     /// Packets each stream's receive ring holds. A multiple of 64.
@@ -162,12 +167,15 @@ fn main() -> Result<()> {
         bail!("--streams must be at least 1");
     }
 
-    // Receive threads get a core each, and everything else stays off those
+    // Receive threads that poll get a core each, and everything else stays off those
     let allowed = sched_getaffinity(Pid::from_raw(0))?;
     let is_allowed = |c: usize| c < CpuSet::count() && allowed.is_set(c).unwrap_or(false);
-    let receive_cores = args.first_core..args.first_core + streams;
+    let receive_cores = match args.sleep {
+        true => 0..0,
+        false => args.first_core..args.first_core + streams,
+    };
     if let Some(core) = receive_cores.clone().find(|c| !is_allowed(*c)) {
-        bail!("{streams} streams need cores {receive_cores:?}, but core {core} is not available");
+        bail!("receiving needs cores {receive_cores:?}, but core {core} is not available");
     }
     let other_cores: Vec<_> = (0..CpuSet::count())
         .filter(|c| is_allowed(*c) && !receive_cores.contains(c))
@@ -243,6 +251,7 @@ fn main() -> Result<()> {
             slots: args.slots,
             mirrored: false,
             payload_cuda: true,
+            can_sleep: args.sleep,
             ..Default::default()
         };
         let output_config = OutputConfig {
@@ -270,7 +279,7 @@ fn main() -> Result<()> {
                 })?,
         );
 
-        let core = args.first_core + i;
+        let core = receive_cores.clone().nth(i);
         let (ctx, runs, stop, events) = (ctx.clone(), runs.clone(), stop.clone(), events.clone());
         let (ready, failed_setup) = (ready.clone(), failed_setup.clone());
         let calibration = calibration.clone();
@@ -282,7 +291,9 @@ fn main() -> Result<()> {
                     guard(i, &events, || {
                         // Whatever happens, everybody must reach the barrier
                         let setup = catch_unwind(AssertUnwindSafe(|| -> Result<_> {
-                            use_cores([core])?;
+                            if let Some(core) = core {
+                                use_cores([core])?;
+                            }
                             let spare = (0..buffers)
                                 .map(|_| HostImage::new(&ctx))
                                 .collect::<Result<Vec<_>, _>>()?;
@@ -306,6 +317,7 @@ fn main() -> Result<()> {
                             returned,
                             to_output,
                             &stream_progress,
+                            args.sleep,
                             &stop,
                             |run| {
                                 let run = run.clone();
@@ -330,12 +342,14 @@ fn main() -> Result<()> {
     ready.wait();
     if !failed_setup.load(Relaxed) {
         info!(
-            "Receiving {streams} streams on {}, UDP ports {}-{}, cores {}-{}. Sending from ports {}-{}",
+            "Receiving {streams} streams on {}, UDP ports {}-{}, {}. Sending from ports {}-{}",
             netdevs.join(", "),
             args.udp_port,
             args.udp_port as usize + streams - 1,
-            receive_cores.start,
-            receive_cores.end - 1,
+            match receive_cores.is_empty() {
+                true => "any core".to_string(),
+                false => format!("cores {}-{}", receive_cores.start, receive_cores.end - 1),
+            },
             args.zmq_port,
             args.zmq_port as usize + streams - 1,
         );

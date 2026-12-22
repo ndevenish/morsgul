@@ -514,11 +514,12 @@ impl Coordinator {
         };
         let working = received.iter().map(|r| r.stats.working).sum::<Duration>();
         info!(
-            "Run {}: receiving took {:.2} s of work for each stream. Fullest ring {:.1}%, longest gap {:.2} ms, slowest to finish {:.2} ms",
+            "Run {}: receiving took {:.2} s of work for each stream. Fullest ring {:.1}%, longest gap {:.2} ms, {:.1} sleeps per image, slowest to finish {:.2} ms",
             run.id,
             working.as_secs_f64() / received.len().max(1) as f64,
             fullest_ring(received) * 100.0,
             longest(|s| s.longest_gap),
+            sum(|s| s.sleeps) as f64 / sum(|s| s.images).max(1) as f64,
             longest(|s| s.ending),
         );
     }
