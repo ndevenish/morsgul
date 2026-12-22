@@ -26,7 +26,8 @@ const TOO_CLOSE: Duration = Duration::from_secs(1);
 pub struct RunSettings {
     /// 0 if not known
     pub num_images: u32,
-    pub mode: RunMode,
+    /// None if not known
+    pub mode: Option<RunMode>,
     pub pedestal_frames: u32,
     pub pedestal_loops: u32,
     /// Angstrom
@@ -126,12 +127,12 @@ impl Readings {
     }
 
     /// The ones that matter to a run in this mode
-    fn used(&self, mode: RunMode) -> Vec<&Reading> {
+    fn used(&self, mode: Option<RunMode>) -> Vec<&Reading> {
         let mut used = vec![&self.num_images, &self.mode];
         match mode {
-            RunMode::Normal => used.push(&self.wavelength),
-            RunMode::Raw => (),
-            RunMode::Pedestal => used.extend([&self.pedestal_frames, &self.pedestal_loops]),
+            Some(RunMode::Normal) => used.push(&self.wavelength),
+            Some(RunMode::Raw) | None => (),
+            Some(RunMode::Pedestal) => used.extend([&self.pedestal_frames, &self.pedestal_loops]),
         }
         used
     }
@@ -189,14 +190,15 @@ impl Readings {
             problems.push("the number of images is not known".to_string());
         }
         let mode = match mode.map(|v| RunMode::try_from(v as i32)) {
-            Some(Ok(mode)) => mode,
+            Some(Ok(mode)) => Some(mode),
             Some(Err(e)) => {
-                problems.push(format!("{e}: treating the run as raw"));
-                RunMode::Raw
+                problems.push(format!("{e}: sending nothing from this run"));
+                None
             }
             None => {
-                problems.push("the run mode is not known: treating the run as raw".to_string());
-                RunMode::Raw
+                problems
+                    .push("the run mode is not known: sending nothing from this run".to_string());
+                None
             }
         };
         let settings = RunSettings {
@@ -396,7 +398,7 @@ mod tests {
             f.settings,
             RunSettings {
                 num_images: 2000,
-                mode: RunMode::Pedestal,
+                mode: Some(RunMode::Pedestal),
                 pedestal_frames: 20,
                 pedestal_loops: 50,
                 wavelength: Some(0.6)
@@ -429,16 +431,13 @@ mod tests {
         let t = Instant::now();
         let mut r = readings(t, [100.0, 7.0, 0.0, 0.0, 0.6]);
         let f = r.freeze(t);
-        assert_eq!(
-            (f.settings.num_images, f.settings.mode),
-            (100, RunMode::Raw)
-        );
+        assert_eq!((f.settings.num_images, f.settings.mode), (100, None));
         assert_eq!(f.problems.len(), 1, "{:?}", f.problems);
 
         r.num_images = Reading::new("N".into());
         r.mode = Reading::new("MODE".into());
         let f = r.freeze(t);
-        assert_eq!((f.settings.num_images, f.settings.mode), (0, RunMode::Raw));
+        assert_eq!((f.settings.num_images, f.settings.mode), (0, None));
         assert!(f.problems.iter().any(|p| p == "N has never been read"));
         assert!(f.problems.iter().any(|p| p == "MODE has never been read"));
     }

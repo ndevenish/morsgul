@@ -176,7 +176,8 @@ use that copy. It is dropped when every stream that took part has ended.
   the freeze or soon after it.
 - **A PV's monitor dies** (a bug, not an IOC that is away): stop with an error once no run is
   in progress, as later runs could get old settings.
-- **Never-read PV:** report an error for that run. Do not panic.
+- **Never-read PV:** report an error for that run. Do not panic. If it is the mode, send
+  nothing.
 - **IOC disconnected:** an epicars `Watcher` keeps returning the last value and
   does not say it is stale. So every PV is also read every 2 s, and a run that starts
   with one not read for 8 s uses its last value and logs an error.
@@ -259,7 +260,7 @@ information: most pixels in a forced image should report that gain.
     bad: register nothing.
   - Otherwise register the streams that pass. One that fails, or sent nothing, keeps its old
     pedestals, marked as outdated. Every later run that uses them logs an error naming the
-    module. A module with no pedestals at all is sent on raw, also with an error.
+    module. Nothing is sent from a module with no pedestals at all, also with an error.
 - **Tell the control system.** `morgul-live` serves status PVs, as well as logging errors.
   Prefix `BL24I-JUNGFRAU:LIVE:` for now (`--status-prefix`):
   - `State`: 0 the last run was fine, 1 warnings, 2 errors. `Message`: what was wrong.
@@ -355,8 +356,8 @@ no harm **provided their slots are zeroed** (see step 2).
      7200 of those checked are correct.
    - Pedestals are kept for each exposure time, but the file only holds the last. It has C++
      morgul's format, but its own name: `/dev/shm/morgul-live-pedestals.h5`.
-   - An image that cannot be corrected is sent raw, with `corrected: false` in its header.
-     C++ drops them.
+   - In Normal mode, an image that cannot be corrected (no pedestals, gain map or wavelength)
+     is not sent, so that nobody mistakes it for corrected data. C++ does the same.
    - **Cost of all 36 streams**, measured 2026-12-22 on two ports with every image corrected.
      Nothing lost at 1 kHz (153 Gb/s) or 1.25 kHz (191 Gb/s). 1 kHz is the target.
 

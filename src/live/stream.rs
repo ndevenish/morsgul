@@ -39,9 +39,9 @@ pub enum Outcome {
     /// Sent on uncorrected, as asked
     #[default]
     Raw,
-    /// Sent on uncorrected, for this reason
+    /// Should have been corrected, but could not be for this reason, so not sent
     NotCorrected(&'static str),
-    /// Sent on uncorrected, as there are none for this exposure time
+    /// Not sent, as there are none for this exposure time
     NoPedestals { exposure_ns: u64 },
     Corrected {
         /// With pedestals older than those of other modules
@@ -199,6 +199,8 @@ struct Calibrator {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Action {
     PassOn,
+    /// Send nothing, so that nobody mistakes it for corrected data
+    Withhold,
     Correct {
         energy_kev: f32,
     },
@@ -290,8 +292,12 @@ impl Calibrator {
         self.action = Action::PassOn;
         let s = &run.settings;
         match s.mode {
-            RunMode::Raw => (),
-            RunMode::Pedestal => {
+            None => {
+                self.action = Action::Withhold;
+                self.module.outcome = Outcome::NotCorrected("the run mode is not known");
+            }
+            Some(RunMode::Raw) => (),
+            Some(RunMode::Pedestal) => {
                 // Otherwise the reason is in the run's own list of problems
                 if check_pedestal(s.num_images, s.pedestal_frames, s.pedestal_loops).is_ok() {
                     self.shared.pedestals.set_pending(true);
@@ -306,7 +312,8 @@ impl Calibrator {
                     };
                 }
             }
-            RunMode::Normal => {
+            Some(RunMode::Normal) => {
+                self.action = Action::Withhold;
                 if self.shared.pedestals.is_pending() {
                     let p = "started before the last pedestal run had been dealt with";
                     self.module.problems.push(p.to_string());
@@ -332,25 +339,29 @@ impl Calibrator {
         Ok(())
     }
 
-    /// Launch what this run needs done to an image. Returns the image to send on, and
-    /// whether it is corrected.
-    fn image(&mut self, f: &GpuFrame<'_>, index: u64) -> io::Result<(u64, bool)> {
+    /// Launch what this run needs done to an image. Returns the image to send on, if any,
+    /// and whether it is corrected.
+    fn image(&mut self, f: &GpuFrame<'_>, index: u64) -> io::Result<Option<(u64, bool)>> {
         if let Some(mode) = forced_mode(f.header.daq_info) {
             self.module.header_modes[mode as usize] += 1;
         }
         if self.half_module(f.header) != self.module.half_module {
             // The calibration we have is for somewhere else
             self.module.moved_images += 1;
-            return Ok((f.data, false));
+            return Ok(match self.action {
+                Action::PassOn | Action::Accumulate { .. } => Some((f.data, false)),
+                Action::Correct { .. } | Action::Withhold => None,
+            });
         }
         match self.action {
-            Action::PassOn => Ok((f.data, false)),
+            Action::PassOn => Ok(Some((f.data, false))),
+            Action::Withhold => Ok(None),
             Action::Accumulate { frames, loops, .. } => {
                 self.headers.image(index, f.header.daq_info, frames, loops);
                 let mode = expected_mode(index, frames, loops);
                 // SAFETY: `f.data` is a whole image, valid until the stream gets here
                 unsafe { self.kernels.accumulate(f.data, &mut self.sums, mode) }?;
-                Ok((f.data, false))
+                Ok(Some((f.data, false)))
             }
             Action::Correct { energy_kev } => {
                 let (Some((_, gains)), Some((pedestals, _))) = (&self.gains, &self.pedestals)
@@ -363,7 +374,7 @@ impl Calibrator {
                     self.kernels
                         .correct(gains, pedestals, f.data, self.corrected, energy_kev)
                 }?;
-                Ok((self.corrected, true))
+                Ok(Some((self.corrected, true)))
             }
         }
     }
@@ -458,7 +469,9 @@ impl Images<'_> {
         self.complete |= missing == 0 && index + 1 == expected;
 
         // Even if we have to drop the image, it should count towards the pedestals
-        let (data, corrected) = self.calibrator.image(f, index)?;
+        let Some((data, corrected)) = self.calibrator.image(f, index)? else {
+            return Ok(());
+        };
 
         self.spare.extend(self.returned.try_iter());
         self.stats.fewest_spare = self.stats.fewest_spare.min(self.spare.len());

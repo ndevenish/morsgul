@@ -259,7 +259,7 @@ impl Coordinator {
         self.learn_positions(&received, &mut status);
         self.report_losses(&run, &received, &sent, &mut status);
         self.report_calibration(&run, &received, &mut status);
-        if run.settings.mode == RunMode::Pedestal {
+        if run.settings.mode == Some(RunMode::Pedestal) {
             self.finish_pedestals(&run, received.iter_mut(), &mut status);
         }
 
@@ -429,10 +429,10 @@ impl Coordinator {
             let name = self.name(r.module.half_module);
             let problem = match &r.module.outcome {
                 Outcome::NoPedestals { exposure_ns } => Some(format!(
-                    "not corrected, no pedestals for {} ms",
+                    "nothing sent, no pedestals for {} ms",
                     *exposure_ns as f64 / 1e6
                 )),
-                Outcome::NotCorrected(why) => Some(format!("not corrected, {why}")),
+                Outcome::NotCorrected(why) => Some(format!("nothing sent, {why}")),
                 Outcome::Corrected { outdated: true } => {
                     Some("corrected with outdated pedestals".to_string())
                 }
@@ -452,14 +452,20 @@ impl Coordinator {
             }
         }
         // Without a wavelength, nobody looked at the pedestals
-        if run.settings.mode == RunMode::Normal && run.settings.wavelength.is_some() {
+        if run.settings.mode == Some(RunMode::Normal)
+            && run
+                .settings
+                .wavelength
+                .and_then(calibration::energy_kev)
+                .is_some()
+        {
             status.pedestals_bad = Some(bad);
         }
         for (problem, modules) in errors {
             let which = self.which(&modules);
             status.errors.push(format!("{problem}: {which}"));
         }
-        if run.settings.mode != RunMode::Pedestal {
+        if run.settings.mode != Some(RunMode::Pedestal) {
             match flagged {
                 [_, 0, 0] => (),
                 [0, _, 0] | [0, 0, _] => status
@@ -620,8 +626,11 @@ fn fullest_ring(received: &[Received]) -> f32 {
 fn announce(run: &Run) {
     let s = &run.settings;
     info!(
-        "Run {} started: {} images, {:?} mode, first frame number {}",
-        run.id, s.num_images, s.mode, run.first_frame
+        "Run {} started: {} images, {} mode, first frame number {}",
+        run.id,
+        s.num_images,
+        s.mode.map_or("unknown".to_string(), |m| format!("{m:?}")),
+        run.first_frame
     );
     for problem in &run.problems {
         error!("Run {}: {problem}", run.id);

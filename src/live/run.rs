@@ -257,7 +257,7 @@ mod tests {
         Arc::new(Runs::new(move || Frozen {
             settings: RunSettings {
                 num_images,
-                mode: RunMode::Raw,
+                mode: Some(RunMode::Raw),
                 pedestal_frames: 0,
                 pedestal_loops: 0,
                 wavelength: None,
