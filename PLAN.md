@@ -384,8 +384,21 @@ no harm **provided their slots are zeroed** (see step 2).
      So threads that sleep should not be pinned. Real-time priority made it worse: threads
      stopped for up to 1.4 s, probably waiting for a CUDA lock held by a thread that could
      not run.
-   - One thread for several streams is not needed when they sleep, and has a risk: it takes
-     20-45 ms to finish a pedestal run, and a ring only holds 64 ms at 1 kHz.
+   - One thread for several streams is not needed when they sleep.
+   - **Buffers.** The detector's maximum is 2.4 kHz: 92 Gb/s for each port with 9 streams, and
+     366 Gb/s in all. The table above is with rings of 4096 packets (27 ms at 2.4 kHz) and 64
+     image buffers for each stream. Those filled up when the machine was busy, so the defaults
+     are now 16384 (107 ms) and 1024. That is 4.6 GB on the GPU and 18 GB on the host. It
+     also covers the 20-45 ms that it takes to finish a pedestal run.
+   - Long runs with those, and 5 s of 72 busy loops every minute. Nothing lost or dropped:
+
+     | 3 minutes, 183 Gb/s, 7.8 million images | Cores | Fullest ring |
+     |---|---|---|
+     | 18 streams at 2.4 kHz, 9 for each port | 8.7 | 52% |
+     | 36 streams at 1.2 kHz, 18 for each port | 10.8 | 16% |
+
+   - Not tested: 366 Gb/s, which needs four ports receiving. nvidia-smi shows the GPU about
+     40% busy at 183 Gb/s, so expect about 80%.
 5. **Compare with C++, then real hardware.** Run the same raw frames through both and
    require identical output. Then one real module, then all 18. Needs the switch fix.
    - *C++ comparison done 2026-12-22*, with `tools/compare-cpp`. Every message is identical
