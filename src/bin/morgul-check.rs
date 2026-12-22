@@ -38,7 +38,8 @@ struct Args {
     /// Check the pixels of one image in this many
     #[arg(long, default_value_t = 1)]
     verify_every: u64,
-    /// Save every message to files in this directory, instead of checking the pixels
+    /// Save every message to files in this directory, instead of checking the pixels.
+    /// Adds to files that are already there.
     #[arg(long, value_name = "DIR")]
     record: Option<std::path::PathBuf>,
     /// Stop when nothing has arrived for this many seconds
@@ -184,6 +185,9 @@ fn check_stream(args: &Args, stream: u16) -> Result<BTreeMap<u32, Seen>> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(dir) = &args.record {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
     let threads: Vec<_> = (0..args.streams)
         .map(|i| {
             let args = args.clone();
