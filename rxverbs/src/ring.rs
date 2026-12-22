@@ -21,11 +21,11 @@ use std::ptr::{self, null_mut};
 
 use crate::cuda::cudarc::driver::{CudaContext, CudaSlice, result as cu_result};
 use rdma_mummy_sys::*;
-use rxring::SlotSource;
 use rxring::header::{
     ETH_IP_UDP_BYTES, PACKETS_PER_FRAME, PAYLOAD_BYTES, SPLIT_OFFSET, SlsDetectorHeader,
     WIRE_PACKET_BYTES,
 };
+use rxring::{PacketRing, SlotSource};
 
 /// Bytes between consecutive header buffers. The first scatter entry starts 6
 /// bytes in, so the 48-byte SLS header (at +42 within the packet) lands
@@ -640,14 +640,28 @@ impl RdmaRing {
     }
 }
 
-// SAFETY (for all of SlotSource): the assembler only asks about slots that
+// SAFETY (for PacketRing and SlotSource): the assembler only asks about slots that
 // have completed and not yet been released. Those buffers are not posted, so
 // the NIC does not write to them while the returned references live.
-impl SlotSource for RdmaRing {
+impl PacketRing for RdmaRing {
     fn header(&self, k: u64) -> &SlsDetectorHeader {
         unsafe { &*self.header_ptr(k) }
     }
 
+    fn release(&mut self, upto: u64) {
+        self.released = self.released.max(upto);
+        // Repost in batches, not one packet at a time
+        let target = self.released + self.slots as u64;
+        if target >= self.posted + POST_BATCH as u64
+            && self.deferred_error.is_none()
+            && let Err(e) = self.post_until(target)
+        {
+            self.deferred_error = Some(e);
+        }
+    }
+}
+
+impl SlotSource for RdmaRing {
     fn payload(&self, k: u64) -> &[u8] {
         assert!(
             !self.payload_cuda,
@@ -667,18 +681,6 @@ impl SlotSource for RdmaRing {
         (self.mirrored || s + n <= self.slots).then(|| unsafe {
             std::slice::from_raw_parts(self.payload_base.add(s * PAYLOAD_BYTES), n * PAYLOAD_BYTES)
         })
-    }
-
-    fn release(&mut self, upto: u64) {
-        self.released = self.released.max(upto);
-        // Repost in batches, not one packet at a time
-        let target = self.released + self.slots as u64;
-        if target >= self.posted + POST_BATCH as u64
-            && self.deferred_error.is_none()
-            && let Err(e) = self.post_until(target)
-        {
-            self.deferred_error = Some(e);
-        }
     }
 }
 

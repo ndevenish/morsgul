@@ -4,19 +4,23 @@ use std::ops::Range;
 
 use crate::header::{PACKETS_PER_FRAME, PAYLOAD_BYTES, SlsDetectorHeader};
 
-/// What the assembler needs from a receive ring, whether software or NIC.
+/// A receive ring, whether software or NIC, as far as headers are concerned.
 ///
 /// Slots are numbered by absolute index `k` (0, 1, 2, ...); slot `k` is the
 /// buffer the `k`-th arriving packet landed in.
-pub trait SlotSource {
+pub trait PacketRing {
     fn header(&self, k: u64) -> &SlsDetectorHeader;
+    /// Slots with absolute index < `upto` may be reposted
+    fn release(&mut self, upto: u64);
+}
+
+/// A receive ring whose payloads the CPU can read
+pub trait SlotSource: PacketRing {
     /// The PAYLOAD_BYTES of slot `k`
     fn payload(&self, k: u64) -> &[u8];
     /// `n` (<= PACKETS_PER_FRAME) consecutive payload slots starting at `k`,
     /// or None if they are not contiguous in memory.
     fn contiguous(&self, k: u64, n: usize) -> Option<&[u8]>;
-    /// Slots with absolute index < `upto` may be reposted
-    fn release(&mut self, upto: u64);
 }
 
 /// The ring had no free posted buffer for an arriving packet
@@ -109,11 +113,17 @@ impl LandingRing {
     }
 }
 
-impl SlotSource for LandingRing {
+impl PacketRing for LandingRing {
     fn header(&self, k: u64) -> &SlsDetectorHeader {
         &self.headers[self.slot(k)]
     }
 
+    fn release(&mut self, upto: u64) {
+        self.released = self.released.max(upto);
+    }
+}
+
+impl SlotSource for LandingRing {
     fn payload(&self, k: u64) -> &[u8] {
         let s = self.slot(k);
         &self.storage[s * PAYLOAD_BYTES..(s + 1) * PAYLOAD_BYTES]
@@ -126,9 +136,5 @@ impl SlotSource for LandingRing {
         let s = self.slot(k);
         (s + n <= self.slots || self.mirrored)
             .then(|| &self.storage[s * PAYLOAD_BYTES..(s + n) * PAYLOAD_BYTES])
-    }
-
-    fn release(&mut self, upto: u64) {
-        self.released = self.released.max(upto);
     }
 }

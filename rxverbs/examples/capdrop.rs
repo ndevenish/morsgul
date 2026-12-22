@@ -9,7 +9,7 @@
 //! `--drop main` drops only in the main thread, to show capabilities are per thread.
 //! Run unprivileged on a binary with `setcap cap_net_raw+ep`; sender: `tx_probe --fast`.
 
-use rxring::SlotSource;
+use rxring::PacketRing;
 use rxverbs::{RdmaConfig, RdmaRing};
 use std::time::{Duration, Instant};
 

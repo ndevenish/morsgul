@@ -7,7 +7,9 @@ pub mod landing;
 pub mod packet;
 pub mod pattern;
 pub mod scenario;
+pub mod tracker;
 
 pub use assembler::{Assembler, AssemblerStats, Frame, HeldFrame};
 pub use header::SlsDetectorHeader;
-pub use landing::{LandingRing, Overrun, SlotSource};
+pub use landing::{LandingRing, Overrun, PacketRing, SlotSource};
+pub use tracker::{FrameTracker, TrackedFrame};

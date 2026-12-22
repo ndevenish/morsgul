@@ -15,9 +15,9 @@
 //! `kernel`: no NIC. Times a stand-in correction kernel on frames (64 packets,
 //! 512 KiB) held in each kind of memory, reading them in place or after a copy
 //! into HBM.
-use rxring::SlotSource;
 use rxring::header::{FRAME_BYTES, PACKETS_PER_FRAME, PAYLOAD_BYTES};
 use rxring::pattern::check_payload;
+use rxring::{PacketRing, SlotSource};
 use rxverbs::cuda::cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, DeviceRepr,
     LaunchConfig, PushKernelArg, result as cu_result,
