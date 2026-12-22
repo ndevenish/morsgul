@@ -4,6 +4,7 @@
 pub mod assembler;
 pub mod header;
 pub mod landing;
+pub mod packet;
 pub mod pattern;
 pub mod scenario;
 
