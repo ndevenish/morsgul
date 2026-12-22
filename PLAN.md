@@ -247,13 +247,19 @@ information: most pixels in a forced image should report that gain.
   the header disagrees.
 - **Never replace good pedestals with bad ones.** Accumulate into temporary buffers.
   Register and save the new pedestals only if the checks pass at the end of the run.
-  Proposed: all 36 streams or none, so a set is never of mixed age (C++ registers
-  each stream separately).
+  Decided 2026-12-22: one missing or broken module must not stop the rest. So judge the
+  run first, then each stream:
+  - If `NumCapture`, F or L is wrong, or no more than half of the 36 streams pass, the run is
+    bad: register nothing.
+  - Otherwise register the streams that pass. One that fails, or sent nothing, keeps its old
+    pedestals, marked as outdated. Every later run that uses them logs an error naming the
+    module. A module with no pedestals at all is sent on raw, also with an error.
 - **Always write the raw images**, whatever the checks say.
 
 | Declared | Headers show | Action |
 |---|---|---|
 | pedestal | matching pattern | register the pedestals |
+| pedestal | matching, but not on a few modules | register the others; error naming those |
 | pedestal | different F or L, or no forced images | error; keep the old pedestals |
 | pedestal | matching pattern with images lost | register, and report the losses |
 | pedestal, `NumCapture` wrong | any | error at the start; write raw, do not register |
@@ -328,7 +334,8 @@ no harm **provided their slots are zeroed** (see step 2).
 5. **Compare with C++, then real hardware.** Run the same raw frames through both and
    require identical output. Then one real module, then all 18. Needs the switch fix.
 
-The writer bugs below can be fixed at any point, but before step 5.
+The writer bugs below can be fixed at any point, but before step 5. The barrier one belongs
+with step 4: a missing module must not hang the writer.
 
 ## Known bugs
 
