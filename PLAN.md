@@ -423,6 +423,10 @@ no harm **provided their slots are zeroed** (see step 2).
    - **1 kHz from the 9M, 2026-12-22.** 10 s, chips off, raw mode: 360000 images from 36
      streams, none incomplete or dropped, fullest ring 1.6%, at most 9 of 1024 image buffers in
      use. Compressing took 0.3 ms for each raw image (about 11 cores), and made 7 GB/s.
+   - **Pedestal mode on the 9M, 2026-12-22.** `pedestalmode 20 50`, chips off: 2000 images from
+     each stream. `daq_info` does show the forced gain of each image: every stream had it, and
+     it matched our pattern for all of M595 half 0 (the log only shows the first failure). The
+     pedestals were rejected, as no pixel was in gain 0, which is right with the chips off.
    - The detector numbers its modules along each row. We had assumed down each column, but
      only in checks and in the test sender. The receiver now takes the position of each stream
      from the headers, and reports an error if it changes or two streams have the same one.
@@ -440,8 +444,6 @@ both were fixed on 2026-12-22. Do not mix pedestals and data from before and aft
 
 ## Open questions
 
-- Does `daq_info` show forced gain image by image in pedestal mode? Record the headers of
-  one short pedestal run.
 - Which IOC serves the new PVs (names agreed for now, see "Run settings"). Is
   `BL24I-JUNGFRAU:LIVE:` right for the status PVs?
 - Static MAC entries on the switch, which is blocked on access to it (`../rxproto/PLAN.md`).
