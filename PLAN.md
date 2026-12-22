@@ -1,0 +1,210 @@
+# morsgul: plan and status
+
+Last updated 2026-12-22. Written so a new session can pick this up without the
+earlier conversation. Paths starting `../` are sibling checkouts.
+
+## Goal
+
+A production Rust replacement for C++ morgul's live receiver
+(`../morgul/cuda/live.cxx`) for the Jungfrau 9M: 36 UDP streams, 9 on each of
+four 100 Gb/s ports. It receives with RDMA raw-packet queues straight into GPU
+memory, runs the real correction kernels, and does not use `slsReceiver`.
+
+C++ morgul stays in production until step 5 passes.
+
+## Where things are
+
+| | |
+|---|---|
+| `../rxproto-rs` | RDMA receive prototype in Rust: `rxring` (assembler, software model, tests), `rxverbs` (NIC ring, GPU ring, benchmarks). Its README has the measurements. |
+| `../rxproto` | C++ original. Its `PLAN.md` has the receiver design, host facts and how to reproduce the results. |
+| `../morgul` | Production C++ and Python: kernels, calibration, pedestals, Python writer. |
+| `../morgul-rs` | Superseded; merged into this repo in `734d272`. |
+
+## Decisions
+
+- **Base:** this repo, as a cargo workspace. Keep the shape (one pinned thread
+  per stream, reporting to a coordinator), epicars, `morgul-writer` and
+  `deluge`. Rewrite `morgul-live`.
+- **Straight to Rust.** Skip the step in `../rxproto/PLAN.md` that puts the new
+  receiver into C++ `live.cxx` first.
+- **Kernels stay in CUDA C++**, compiled to PTX as `rxverbs/build.rs` does.
+- **Payload ring in GPU memory.** It lost nothing at 200 Gb/s with the correction
+  kernel running; a host ring lost up to 13 M of 23 M packets at 100 Gb/s.
+- **Run settings come from EPICS**, monitored and frozen at the first packet.
+  See "Run settings".
+
+## Run settings
+
+`slsReceiver` used to deliver these with each frame. They become PVs:
+
+| Setting | PV |
+|---|---|
+| Expected images | `NumCapture` (exists) |
+| Run mode: normal, raw or pedestal | new |
+| Pedestal frames, pedestal loops | new |
+| Wavelength | `BL24I-MO-DCM-01:WAVELENGTH.RBV` (exists) |
+
+All are monitored (`Client::watch`), so the values are already in memory when a
+packet lands. There is no "ready to trigger" handshake.
+
+**Freeze once per acquisition, for all streams.** The first stream to get a packet
+copies every value into one shared read-only settings object. The other streams
+use that copy. It is dropped when every stream that took part has ended.
+
+- **Late updates:** the start script must set the PVs well before the trigger. The
+  receiver cannot enforce this, so it logs an error if a PV changed just before
+  the freeze or soon after it.
+- **Never-read PV:** report an error for that run. Do not panic.
+- **IOC disconnected:** an epicars `Watcher` keeps returning the last value and
+  does not say it is stale. Add a connection status to epicars.
+- **Back-to-back runs:** a stream that lost packets only ends on timeout (500 ms in
+  `morgul-live` today). A run starting before that would inherit the old settings,
+  so the gap must be longer, or the frame counter must restart each run so the
+  change can be detected.
+- The start script sets the mode for every run, including normal ones. After the
+  freeze it can set it back to normal safely.
+
+**Frame index:** the header carries the detector's frame number, not the index in the
+run. All streams must subtract the same first frame number; if each used its own
+first packet, a lost first frame would shift that module.
+
+## Pedestal runs
+
+### What the detector does
+
+With `pedestal_frames` = F and `pedestal_loops` = L, the detector overrides the
+number of images to `2 * F * L`. By C++ morgul's logic
+(`live.cxx`, `process_frame`), for image index i counted from 0:
+
+- `i % F != F - 1`: gain not forced (G0)
+- `i % F == F - 1`: gain forced, to G1 if `i < F * L`, otherwise G2
+
+So a run starts with F - 1 unforced images and looks like normal data at the first
+packet. The mode has to be declared by PV; the headers can only check it.
+
+### What the packet header says
+
+`SlsDetectorHeader::daq_info` (SLS `detSpec3`), bits 12-13. Values are from the
+detector server's `RegisterDefs.h`:
+
+| bits 13-12 | meaning |
+|---|---|
+| `00` | not forced |
+| `01` | forced to G1 |
+| `11` | forced to G2 (both bits, not just bit 13) |
+
+**Not verified:** that the detector's built-in pedestal mode sets these bits image by
+image. Check with a recorded pedestal run before relying on them.
+
+### Cross-checks
+
+At the freeze:
+
+1. `NumCapture == 2 * F * L`, with F and L both at least 1.
+
+During the run, per stream, from the headers:
+
+2. **F:** the forced images are F frame numbers apart. The unforced images before the
+   first forced one also give it: there should be F - 1. Prefer the spacing, since
+   it still works if the first image was lost. Use differences in frame number, not
+   counts of images received, and expect a multiple of F where a forced image was
+   lost.
+3. **L:** there are L images forced to G1, then L forced to G2. With losses, use the
+   frame numbers: the last G1 and first G2 images are F apart.
+4. **Start of run:** the first forced image is number `start + F - 1`. This checks the
+   first frame number the streams share, and can recover it if image 0 was lost.
+5. **Agreement:** all 36 streams see the same flags for the same frame number.
+
+With F = 1 every image is forced, which looks like a fixed-gain run until the change
+from G1 to G2.
+
+If the header bits turn out not to work, bits 14-15 of the pixels give the same
+information: most pixels in a forced image should report that gain.
+
+### Using the results
+
+- **Expected gain:** once the bits are verified, take each image's expected gain from
+  its header instead of from the image index. A lost or misnumbered image then cannot
+  put data in the wrong gain. Until then use the index, as C++ does, and only warn if
+  the header disagrees.
+- **Never replace good pedestals with bad ones.** Accumulate into temporary buffers.
+  Register and save the new pedestals only if the checks pass at the end of the run.
+  Proposed: all 36 streams or none, so a set is never of mixed age (C++ registers
+  each stream separately).
+- **Always write the raw images**, whatever the checks say.
+
+| Declared | Headers show | Action |
+|---|---|---|
+| pedestal | matching pattern | register the pedestals |
+| pedestal | different F or L, or no forced images | error; keep the old pedestals |
+| pedestal | matching pattern with images lost | register, and report the losses |
+| pedestal, `NumCapture` wrong | any | error at the start; write raw, do not register |
+| normal | pedestal pattern | error; mark the run's corrected data as bad |
+| normal | every image forced the same way | warn: detector is in a fixed-gain mode |
+
+The accumulate kernel skips pixels that are exactly 0, so packets lost from an image do
+no harm **provided their slots are zeroed** (see step 2).
+
+## Steps
+
+1. **Workspace.** Bring in `rxring` and `rxverbs` with their tests. Commit the epicars
+   submodule pointer (the checkout is 8 commits ahead of the pinned one). Drop the
+   unused `cuda_std` and `strfmt`.
+   *Done when* a fresh clone builds and the tests pass.
+2. **Assembler on GPU memory.** Today it cannot drive a GPU ring: `contiguous()` returns
+   `None`, so every frame goes to the CPU repair path, which panics. Make it output slot
+   positions and a packet mask. In-order frames are used in place; others, including
+   frames that wrap the end of the ring, are gathered into a spare GPU buffer. Zero the
+   missing packets, or old data shows through. Also add a reset between acquisitions:
+   if the frame counter goes back, every packet is currently counted as late.
+   *Done when* lossy, reordered streams give the same result as the software model.
+3. **New live binary, raw mode.** Each stream's thread polls, assembles, launches GPU work
+   and releases slots when it finishes; a second thread does LZ4 and ZMQ. Include the
+   settings freeze, GPU bitshuffle, and loss reporting from the RDMA `out_of_buffer`
+   counter (ethtool does not show it). Bad packets are counted, never a panic.
+   *Done when* it runs at 200 Gb/s without loss and CPU use has been measured.
+4. **Correction and pedestals.** Port gain loading, the pedestal library and the pedestal
+   run handling above. The kernels are small; most of the work is in
+   `../morgul/cuda/calibration.cxx`.
+   *Done when* pedestal tests with wrong F, wrong L, a lost first image and a lost forced
+   image all behave as in the table.
+5. **Compare with C++, then real hardware.** Run the same raw frames through both and
+   require identical output. Then one real module, then all 18. Needs the switch fix.
+
+The writer bugs below can be fixed at any point, but before step 5.
+
+## Known bugs
+
+`src/bin/morgul-writer.rs`:
+
+- Line 104: module index is `det_shape.0 * row + column`; the Python writer uses
+  `detshape[1] * column + row`. For the 9M that is `3*row + column` against
+  `12*column + row`, so files get different module numbers. Match Python.
+- Lines 576-582, 654: if one stream gets no data, the others wait at the barrier
+  forever.
+- Line 181: `set_received_frames` stores to `frames` (the expected count) instead of
+  `received_frames`. Not called yet.
+- Lines 394, 408: `frames_seen` is zeroed before the "Collection complete" message, so
+  it always reports 0 frames.
+
+`src/bin/morgul-live.rs` (to be rewritten; listed so they are not carried over):
+
+- 262-288: `previous_image` never receives packets, so one packet swapped across a
+  frame boundary splits two frames into about four.
+- 205-212: the kernel's drop count is cumulative, so after one overflow every later
+  packet prints a message.
+- 244-259: a malformed packet panics the stream's thread, and nothing notices.
+- 167, 241: the header is read from a buffer that is not guaranteed to be aligned.
+- 175: the acquisition number is read before the coordinator increments it.
+
+## Open questions
+
+- Does `daq_info` show forced gain image by image in pedestal mode? Record the headers of
+  one short pedestal run.
+- Does the detector's frame counter restart each run?
+- Is there enough CPU? 36 polling threads use half of the 72 cores. At 400 Gb/s, LZ4 on
+  the other 36 needs about 1.4 GB/s per core.
+- Names for the new PVs, and which IOC serves them.
+- Switch MAC learning: static entries, or periodic announcements by the receiver.
+  Blocked on switch access; see `../rxproto/PLAN.md`.
