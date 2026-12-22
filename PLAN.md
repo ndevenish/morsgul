@@ -34,6 +34,91 @@ C++ morgul stays in production until step 5 passes.
 - **Run settings come from EPICS**, monitored and frozen at the first packet.
   See "Run settings".
 
+## Architecture
+
+One stream shown; there are 36, each with its own ring, two threads and ZMQ port.
+
+```
+ EPICS PVs                            Jungfrau half module
+ NumCapture, mode, F, L,              one UDP port, 64 packets per image
+ wavelength                                      |
+     | monitor                                   v
+     v                                NIC: splits each packet
++---------------------+                |                     |
+| Coordinator         |        90 B headers           8192 B pixels
+| (one, shared)       |                |                     |
+| - run settings,     |                v                     v
+|   frozen at first   |         +-------------+      +----------------+
+|   packet            |         | header ring |      | payload ring   |
+| - run start/end     |         | HOST memory |      | GPU memory     |
+| - pedestal verdict  |         +-------------+      +----------------+
+|   across 36 streams |                |                     |
+| - progress, losses  |                v                     |
++---------------------+   +--------------------------+       |
+     ^          |         | RECEIVE THREAD (pinned)  |       |
+     | events   | settings| - poll NIC               |       |
+     |          +-------->| - assemble from headers  |       |
+     +--------------------| - check daq_info         |       |
+                          | - launch GPU work        |       |
+                          | - release slots when the |       |
+                          |   GPU has finished       |       |
+                          +--------------------------+       |
+                                       | launch              |
+                                       v                     v
+                          +---------------------------------------+
+                          | GPU STREAM                            |
+                          | 1 gather/zero (only damaged frames)   |
+                          | 2 correct | raw copy | raw copy +     |
+                          |                        accumulate     |
+                          | 3 bitshuffle                          |
+                          | 4 copy to a pooled host buffer        |
+                          +---------------------------------------+
+                                       | finished buffer + frame info
+                                       v
+                          +--------------------------+
+                          | OUTPUT THREAD            |
+                          | LZ4, then ZMQ push       |
+                          +--------------------------+
+                                       | same messages as C++ morgul
+                                       v
+                          morgul-writer (separate process) -> HDF5
+```
+
+- The CPU never reads pixels until step 4 has copied out the finished image.
+- A ring and its assembler stay on one thread (`RdmaRing` is not `Send`), so the
+  receive thread also releases the slots.
+- The receive thread must never wait for the output thread. If LZ4 or ZMQ falls behind and
+  the host buffers run out, drop that image's output and count it. Pedestal
+  accumulation still runs.
+- Gain and pedestal maps are in GPU memory, shared read-only by all streams, and
+  replaced only between runs.
+
+## Code layout
+
+```
+morsgul/
+  Cargo.toml            existing package, now also the workspace root
+  epicars/              submodule, unchanged apart from a connection status
+  rxring/               from rxproto-rs; assembler changed in step 2
+  rxverbs/              from rxproto-rs; plus its probes and benchmarks
+  morgul-gpu/           new: kernels (.cu to PTX), gain maps, pedestal library
+  src/utils.rs          kept; its SlsDetectorHeader is replaced by rxring's
+  src/live/             new: settings, stream, output, coordinator
+  src/bin/morgul-live.rs     rewritten: arguments and startup only
+  src/bin/morgul-writer.rs   kept, with bug fixes
+  src/bin/fauxdin-meta.rs    kept; new PVs added for testing
+  src/bin/deluge*.rs         kept
+```
+
+What stays from today's 1,800 or so lines (without epicars): everything except
+`morgul-live.rs`, which is about a quarter. From that file, keep the ideas of core
+pinning, thread priority, the `Starting`/`ImageReceived`/`Ended` events and the
+coordinator loop. The socket code, packet loop and image buffers go.
+
+`deluge` sends over ordinary UDP, but the new receiver needs an RDMA-capable NIC. To
+test without one, use `rxring`'s software ring, or write a `SlotSource` that reads a
+socket (optional).
+
 ## Run settings
 
 `slsReceiver` used to deliver these with each frame. They become PVs:
@@ -154,7 +239,7 @@ no harm **provided their slots are zeroed** (see step 2).
    *Done when* a fresh clone builds and the tests pass.
 2. **Assembler on GPU memory.** Today it cannot drive a GPU ring: `contiguous()` returns
    `None`, so every frame goes to the CPU repair path, which panics. Make it output slot
-   positions and a packet mask. In-order frames are used in place; others, including
+   positions, a packet mask and the frame's `daq_info`. In-order frames are used in place; others, including
    frames that wrap the end of the ring, are gathered into a spare GPU buffer. Zero the
    missing packets, or old data shows through. Also add a reset between acquisitions:
    if the frame counter goes back, every packet is currently counted as late.
