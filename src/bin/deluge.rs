@@ -28,12 +28,15 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use bytemuck::bytes_of;
 use clap::Parser;
+use morgul_gpu::pedestals::expected_mode;
 use morsgul::utils::{DelugeTrigger, check_raw_permission, raw_socket};
 use pnet::datalink::{self, MacAddr};
 use rxring::SlsDetectorHeader;
-use rxring::header::{ETH_IP_UDP_BYTES, PACKETS_PER_FRAME, SPLIT_OFFSET, WIRE_PACKET_BYTES};
+use rxring::header::{
+    ETH_IP_UDP_BYTES, PACKETS_PER_FRAME, PAYLOAD_BYTES, SPLIT_OFFSET, WIRE_PACKET_BYTES,
+};
 use rxring::packet::Route;
-use rxring::pattern::make_header;
+use rxring::pattern::{dark_value, make_header};
 use rxring::scenario::{Fault, ScenarioConfig, generate};
 
 /// Half-module rows in the 9M: a column is 6 modules, each of two halves
@@ -87,6 +90,32 @@ struct Args {
     #[arg(long)]
     scenario: bool,
 
+    /// Send a pedestal run: F images in each loop, and L loops for each forced gain.
+    /// The number of images is 2*F*L, whatever --frames or the trigger says.
+    #[arg(long, value_name = "F,L", value_parser = parse_pedestal, conflicts_with = "scenario")]
+    pedestal: Option<(u32, u32)>,
+
+    /// Pedestal runs: do not set the forced gain bits in the packet headers
+    #[arg(long, requires = "pedestal")]
+    no_gain_flags: bool,
+
+    /// Send dark images like those of a pedestal run, with this much added to
+    /// every pixel (in detector units, G0)
+    #[arg(long, value_name = "ADU", conflicts_with_all = ["scenario", "pedestal"])]
+    signal: Option<u16>,
+
+    /// Do not send this stream at all. Can be repeated.
+    #[arg(long, value_name = "STREAM")]
+    silent: Vec<usize>,
+
+    /// Pedestal runs: this stream stays in G0, as if broken. Can be repeated.
+    #[arg(long, value_name = "STREAM", requires = "pedestal")]
+    broken: Vec<usize>,
+
+    /// Pedestal runs and --signal: lose this image, on every stream. Can be repeated.
+    #[arg(long, value_name = "INDEX")]
+    lose_image: Vec<u64>,
+
     /// Scenario seed for the first stream; stream N uses seed + N
     #[arg(long, default_value_t = 1, requires = "scenario")]
     seed: u64,
@@ -98,6 +127,25 @@ struct Args {
     /// Chance that a packet swaps places with the next one
     #[arg(long, default_value_t = 0.0, requires = "scenario")]
     swap: f64,
+}
+
+fn parse_pedestal(s: &str) -> Result<(u32, u32), String> {
+    let (f, l) = s.split_once(',').ok_or("expected F,L")?;
+    let number = |v: &str| v.parse::<u32>().map_err(|e| format!("'{v}': {e}"));
+    match (number(f)?, number(l)?) {
+        (f, l) if f > 0 && l > 0 => Ok((f, l)),
+        _ => Err("F and L must be at least 1".to_string()),
+    }
+}
+
+/// Images that look like the detector's
+#[derive(Debug, Clone)]
+struct Simulation {
+    pedestal: Option<(u32, u32)>,
+    gain_flags: bool,
+    broken: bool,
+    signal: u16,
+    lose_images: Vec<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +280,8 @@ struct Stream {
     index: usize,
     next_frame: u64,
     scenario: Option<ScenarioConfig>,
+    simulation: Option<Simulation>,
+    silent: bool,
 }
 
 impl Stream {
@@ -248,8 +298,16 @@ impl Stream {
 
     /// Send one acquisition, returning the number of packets sent
     fn send(&mut self, frames: u64, exptime: f32) -> io::Result<u64> {
+        let pedestal = self.simulation.as_ref().and_then(|s| s.pedestal);
+        let frames = pedestal.map_or(frames, |(f, l)| 2 * f as u64 * l as u64);
         let first_frame = self.next_frame;
         self.next_frame += frames;
+        if self.silent {
+            return Ok(0);
+        }
+        if let Some(simulation) = &self.simulation {
+            return self.send_simulation(simulation, first_frame, frames, exptime);
+        }
         match self.scenario.clone() {
             None => self.send_perfect(first_frame, frames, exptime),
             Some(config) => self.send_scenario(
@@ -285,6 +343,57 @@ impl Stream {
             }
         }
         Ok(frames * PACKETS_PER_FRAME as u64)
+    }
+
+    /// One image for each gain mode is made in advance, and sent as needed
+    fn send_simulation(
+        &self,
+        simulation: &Simulation,
+        first_frame: u64,
+        frames: u64,
+        exptime: f32,
+    ) -> io::Result<u64> {
+        let mut images: Vec<Vec<u8>> = (0..3u8)
+            .map(|mode| {
+                let mut image = vec![0u8; PACKETS_PER_FRAME * WIRE_PACKET_BYTES];
+                let packets = image.as_chunks_mut::<WIRE_PACKET_BYTES>().0;
+                for (p, out) in packets.iter_mut().enumerate() {
+                    let header = self.header(first_frame, p as u32, exptime);
+                    self.route.write_packet(0, &header, 0, out);
+                    let pixels = out[SPLIT_OFFSET..].as_chunks_mut::<2>().0;
+                    for (i, pixel) in pixels.iter_mut().enumerate() {
+                        let index = p * PAYLOAD_BYTES / 2 + i;
+                        let value = dark_value(self.index, index, mode) + simulation.signal;
+                        let gain_bits = [0b00, 0b01, 0b11][mode as usize] << 14;
+                        *pixel = (gain_bits | value.min(0x3fff)).to_ne_bytes();
+                    }
+                }
+                image
+            })
+            .collect();
+        let mut sent = 0;
+        let start = Instant::now();
+        for i in (0..frames).filter(|i| !simulation.lose_images.contains(i)) {
+            let mode = match simulation.pedestal {
+                Some((f, l)) if !simulation.broken => expected_mode(i, f, l),
+                _ => 0,
+            };
+            let image = &mut images[mode as usize];
+            let packets = image.as_chunks_mut::<WIRE_PACKET_BYTES>().0;
+            for (p, out) in packets.iter_mut().enumerate() {
+                let mut header = self.header(first_frame + i, p as u32, exptime);
+                if simulation.gain_flags {
+                    header.daq_info |= [0b00, 0b01, 0b11][mode as usize] << 12;
+                }
+                out[ETH_IP_UDP_BYTES..SPLIT_OFFSET].copy_from_slice(bytes_of(&header));
+            }
+            wait_until(start + Duration::from_secs_f64(exptime as f64 * i as f64));
+            for batch in image.chunks(SEND_BATCH * WIRE_PACKET_BYTES) {
+                self.sender.send_batch(batch)?;
+            }
+            sent += PACKETS_PER_FRAME as u64;
+        }
+        Ok(sent)
     }
 
     /// Packets lost and reordered as `config` says, spread evenly over time
@@ -353,6 +462,16 @@ impl Streams {
                     swap_prob: args.swap,
                     ..Default::default()
                 }),
+                simulation: (args.pedestal.is_some() || args.signal.is_some()).then(|| {
+                    Simulation {
+                        pedestal: args.pedestal,
+                        gain_flags: !args.no_gain_flags,
+                        broken: args.broken.contains(&index),
+                        signal: args.signal.unwrap_or(0),
+                        lose_images: args.lose_image.clone(),
+                    }
+                }),
+                silent: args.silent.contains(&index),
             };
             if index % args.streams == 0 {
                 println!(

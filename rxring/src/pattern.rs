@@ -69,6 +69,14 @@ pub fn is_zero_payload(data: &[u8]) -> bool {
     data.iter().all(|&b| b == 0)
 }
 
+/// A pixel of a simulated dark image, without its gain bits: a pedestal that
+/// depends on the stream, the pixel and the gain mode (0 to 2)
+pub fn dark_value(stream: usize, pixel: usize, mode: u8) -> u16 {
+    let base = [2500, 14500, 14000][mode as usize];
+    let key = (stream as u64) << 32 | (mode as u64) << 24 | pixel as u64;
+    base + (mix64(key.wrapping_mul(GOLDEN)) % 1000) as u16
+}
+
 /// A valid Jungfrau header for (frame, packet)
 pub fn make_header(frame: u64, packet: u32) -> SlsDetectorHeader {
     SlsDetectorHeader {

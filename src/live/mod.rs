@@ -1,5 +1,6 @@
 //! The live receiver: see "Architecture" in PLAN.md
 
+pub mod calibration;
 pub mod coordinator;
 pub mod output;
 pub mod run;
