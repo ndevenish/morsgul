@@ -1,19 +1,20 @@
 use morsgul::pvs::DEFAULT_WRITER_PREFIX;
 use std::{
+    collections::BTreeMap,
     io::Write,
     num::NonZeroU16,
     panic::{self, UnwindSafe},
     path::{Path, PathBuf},
     sync::{
-        Arc, Barrier,
-        atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use colored::Colorize;
 use epicars::providers::intercom::Intercom;
@@ -101,33 +102,15 @@ struct Header {
 
 impl Header {
     fn get_module_index(&self) -> u16 {
-        self.det_shape.0 * self.row as u16 + self.column as u16
+        // As the Python writer numbers them: down each column in turn
+        self.det_shape.1 * self.column as u16 + self.row as u16
     }
 }
 #[derive(Clone, Debug)]
 struct SharedState {
-    barrier: Arc<Barrier>,
     cancelled: Arc<AtomicBool>,
-    #[allow(dead_code)]
-    listeners_ready: Arc<AtomicU16>,
-    // condition_mutex: Arc<Mutex<bool>>,
     pv: SharedPV,
     state: mpsc::Sender<(u16, LifeCycleState)>,
-}
-impl SharedState {
-    fn new(
-        num_listeners: NonZeroU16,
-        pv: SharedPV,
-        state_sender: mpsc::Sender<(u16, LifeCycleState)>,
-    ) -> Self {
-        SharedState {
-            barrier: Arc::new(Barrier::new(num_listeners.get() as usize)),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            listeners_ready: Arc::new(AtomicU16::new(0)),
-            state: state_sender,
-            pv,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -242,23 +225,120 @@ where
     }
 }
 
+/// What a listener tells the main thread. Each one follows the runs on its own, so
+/// that one which gets nothing cannot hold up the others.
 #[derive(Debug)]
 enum LifeCycleState {
-    Ready,
     Started {
         acquisition: u32,
         expected_frames: usize,
     },
     Frame {
-        #[allow(dead_code)]
-        index: usize,
+        acquisition: u32,
         size: usize,
     },
     Complete {
-        #[allow(dead_code)]
-        total_frames: usize,
+        acquisition: u32,
+        /// Images from beyond the expected number, which were not written
+        extra_frames: usize,
     },
-    NoUpdate,
+}
+
+/// How a run is going, over every listener
+struct Collection {
+    expected_frames: usize,
+    started: Vec<u16>,
+    complete: usize,
+    frames: usize,
+    extra_frames: usize,
+    bytes: usize,
+    progress: ProgressBar,
+    last_update: Instant,
+}
+
+/// How long to wait for more listeners to start, once those that did have finished
+const COLLECTION_LINGER: Duration = Duration::from_secs(1);
+
+/// Take account of something a listener has told us
+fn follow(
+    collections: &mut BTreeMap<u32, Collection>,
+    port: u16,
+    update: LifeCycleState,
+    pv: &SharedPV,
+    opts: &Args,
+) {
+    match update {
+        LifeCycleState::Started {
+            acquisition,
+            expected_frames,
+        } => {
+            let c = collections.entry(acquisition).or_insert_with(|| {
+                info!(
+                    "Started acquisition {}, expect {} images",
+                    acquisition.to_string().bright_cyan(),
+                    expected_frames.to_string().bright_cyan()
+                );
+                info!(
+                    "Writing to data files {}",
+                    pv.get_filename_template().to_string_lossy().purple()
+                );
+                Collection {
+                    expected_frames,
+                    started: Vec::new(),
+                    complete: 0,
+                    frames: 0,
+                    extra_frames: 0,
+                    bytes: 0,
+                    progress: ProgressBar::new(
+                        expected_frames as u64 * opts.listeners.get() as u64,
+                    ),
+                    last_update: Instant::now(),
+                }
+            });
+            c.started.push(port);
+            c.last_update = Instant::now();
+        }
+        LifeCycleState::Frame { acquisition, size } => {
+            if let Some(c) = collections.get_mut(&acquisition) {
+                c.frames += 1;
+                c.bytes += size;
+                c.progress.inc(1);
+                c.last_update = Instant::now();
+            }
+        }
+        LifeCycleState::Complete {
+            acquisition,
+            extra_frames,
+        } => {
+            if let Some(c) = collections.get_mut(&acquisition) {
+                c.complete += 1;
+                c.extra_frames += extra_frames;
+                c.last_update = Instant::now();
+            }
+        }
+    }
+}
+
+fn report(acquisition: u32, c: &Collection, listeners: std::ops::Range<u16>) {
+    c.progress.finish_and_clear();
+    info!(
+        "Acquisition {acquisition} complete. {} frames written for {} bytes",
+        c.frames, c.bytes
+    );
+    let silent: Vec<_> = listeners.filter(|p| !c.started.contains(p)).collect();
+    if !silent.is_empty() {
+        error!("Acquisition {acquisition}: nothing from ports {silent:?}");
+    }
+    let missing = (c.expected_frames * c.started.len()).saturating_sub(c.frames);
+    if missing > 0 {
+        error!("Acquisition {acquisition}: {missing} images missing from the ports that sent some");
+    }
+    if c.extra_frames > 0 {
+        error!(
+            "Acquisition {acquisition}: {} images not written, as only {} were expected from each port",
+            c.extra_frames, c.expected_frames
+        );
+    }
 }
 
 fn main() {
@@ -292,6 +372,13 @@ fn main() {
          | |/ |/ / /  / / /_/  __/ /
          |__/|__/_/  /_/\__/\___/_/"#
     );
+    // Files cannot be created without it, so better to find out now
+    if !hdf5::filters::Filter::user(BITSHUFFLE_FILTER, &[]).is_available() {
+        error!(
+            "HDF5 cannot find the bitshuffle filter. Set HDF5_PLUGIN_PATH to the directory of libh5bshuf.so"
+        );
+        std::process::exit(1);
+    }
     let start_port = opts.connection_string.1 + opts.skipped_ports;
     info!(
         "Connecting {} listeners to {}",
@@ -309,7 +396,11 @@ fn main() {
 
     // Make the shared communication object
     let (sender, state_rec) = mpsc::channel();
-    let shared_state = SharedState::new(opts.listeners, pvs, sender);
+    let shared_state = SharedState {
+        cancelled: Arc::new(AtomicBool::new(false)),
+        pv: pvs,
+        state: sender,
+    };
 
     // Keep track of per-thread stats
     let mut status_data = Vec::new();
@@ -330,113 +421,34 @@ fn main() {
             });
         }));
     }
-    #[derive(Debug)]
-    enum BulkStates {
-        Starting,
-        Ready,
-        Capturing,
-        Complete,
-    }
-
-    let mut bulk_state = BulkStates::Starting;
-    let mut expected_frames;
-    let mut count_ready = 0u16;
-    let mut count_complete: u16 = 0u16;
-    let mut frames_seen = 0usize;
-    let mut bytes_written = 0usize;
+    let listeners = start_port..(start_port + opts.listeners.get());
+    let mut collections = BTreeMap::<u32, Collection>::new();
     let mut spinner = ball_spinner();
-    let mut last_update = Instant::now();
-    let mut progress: Option<ProgressBar> = None;
+    let mut last_spin = Instant::now();
+    info!("Ready for acquisition");
     // While all the threads run, we coordinate the shared data/state
     while !shared_state.cancelled.load(Ordering::Relaxed) {
-        let (_port, status_update) = match state_rec.recv_timeout(Duration::from_millis(100)) {
-            Ok(x) => x,
-            Err(RecvTimeoutError::Timeout) => (0, LifeCycleState::NoUpdate),
+        match state_rec.recv_timeout(Duration::from_millis(100)) {
+            Ok((port, update)) => follow(&mut collections, port, update, &shared_state.pv, &opts),
+            Err(RecvTimeoutError::Timeout) => (),
             Err(RecvTimeoutError::Disconnected) => break,
-        };
-
-        match bulk_state {
-            BulkStates::Ready => match status_update {
-                LifeCycleState::Started {
-                    acquisition,
-                    expected_frames: expected_frames_update,
-                } => {
-                    count_ready = 0;
-                    expected_frames = expected_frames_update;
-                    info!(
-                        "Started acquisition {}, expect {} images",
-                        acquisition.to_string().bright_cyan(),
-                        expected_frames.to_string().bright_cyan()
-                    );
-                    progress = Some(ProgressBar::new(
-                        expected_frames as u64 * (opts.listeners.get() as u64),
-                    ));
-                    info!(
-                        "Writing to data files {}",
-                        shared_state
-                            .pv
-                            .get_filename_template()
-                            .to_string_lossy()
-                            .purple()
-                    );
-                    bulk_state = BulkStates::Capturing;
-                }
-                LifeCycleState::NoUpdate => (),
-                x => panic!("Received something other than Starting update when ready: {x:?}"),
-            },
-            BulkStates::Capturing => match status_update {
-                LifeCycleState::Started { .. } => (),
-                LifeCycleState::Frame { index: _, size } => {
-                    frames_seen += 1;
-                    bytes_written += size;
-                    progress.as_ref().unwrap().inc(1);
-                }
-                LifeCycleState::Complete { .. } => {
-                    count_complete += 1;
-                    if count_complete == opts.listeners.get() {
-                        bulk_state = BulkStates::Complete;
-                        count_complete = 0;
-                        progress.as_ref().unwrap().finish_and_clear();
-                        frames_seen = 0;
-                    }
-                }
-                LifeCycleState::NoUpdate => (),
-                x => panic!("Unexpected message in Capturing state: {x:?}"),
-            },
-            BulkStates::Complete => match status_update {
-                LifeCycleState::Ready => {
-                    count_ready += 1;
-                    if count_ready == opts.listeners.get() {
-                        // Collection completely finished, do any global post here
-                        info!(
-                            "Collection complete. {frames_seen} frames written for {bytes_written} bytes"
-                        );
-                        frames_seen = 0;
-                        bulk_state = BulkStates::Ready;
-                    }
-                }
-                LifeCycleState::NoUpdate => (),
-                x => panic!("Unexpected status message when Complete: {x:?}"),
-            },
-            BulkStates::Starting => match status_update {
-                LifeCycleState::Ready => {
-                    count_ready += 1;
-                    if count_ready == opts.listeners.get() {
-                        bulk_state = BulkStates::Ready;
-                        info!("Ready for acquisition");
-                    }
-                }
-                LifeCycleState::NoUpdate => (),
-                x => panic!("Unexpected status message when Starting: {x:?}"),
-            },
         }
-        if let BulkStates::Ready = bulk_state
-            && Instant::now() - last_update > Duration::from_millis(100)
-        {
+        // Over once every listener has finished, or those that took part have, and it
+        // is too late for any more to join in
+        collections.retain(|acquisition, c| {
+            let all = c.started.len() == listeners.len();
+            let over = c.complete == c.started.len()
+                && (all || c.last_update.elapsed() > COLLECTION_LINGER);
+            if over {
+                report(*acquisition, c, listeners.clone());
+            }
+            !over
+        });
+        if collections.is_empty() && last_spin.elapsed() > Duration::from_millis(100) {
             print!("      {}\r", spinner.next().unwrap());
             let _ = std::io::stdout().flush();
-            last_update = Instant::now();
-        };
+            last_spin = Instant::now();
+        }
     }
 
     // Now, wait for all threads to finish...
@@ -460,6 +472,9 @@ struct HDF5Writer {
     current_dataset: Option<hdf5::Dataset>,
     frames: usize,
 }
+/// The number registered for the bitshuffle filter
+const BITSHUFFLE_FILTER: i32 = 32008;
+
 fn create_hdf5_file(filename: &Path, frames: usize, header: Header) -> Result<hdf5::File> {
     let _ = std::fs::create_dir(filename.parent().unwrap());
     let h5 = hdf5::File::create_excl(filename)?;
@@ -485,10 +500,10 @@ fn create_hdf5_file(filename: &Path, frames: usize, header: Header) -> Result<hd
                 .as_secs_f32()),
         )?;
     h5.new_dataset_builder()
-        .chunk((1usize, header.shape.0 as usize, header.shape.1 as usize))
-        .add_filter(32008, &[0, 2])
+        .chunk((1usize, header.shape.1 as usize, header.shape.0 as usize))
+        .add_filter(BITSHUFFLE_FILTER, &[0, 2])
         .empty::<u16>()
-        .shape([frames, header.shape.0 as usize, header.shape.1 as usize])
+        .shape([frames, header.shape.1 as usize, header.shape.0 as usize])
         .create("data")?;
 
     Ok(h5)
@@ -528,7 +543,8 @@ impl HDF5Writer {
             // Close one if open already
             self.close();
             debug!("Creating output file {}", filename.to_string_lossy());
-            let file = create_hdf5_file(filename.as_path(), self.frames, self.header).unwrap();
+            let file = create_hdf5_file(filename.as_path(), self.frames, self.header)
+                .with_context(|| format!("cannot create {}", filename.display()))?;
             self.current_filename = Some(filename);
             self.current_dataset = Some(file.dataset("data")?);
             self.current_file = Some(file);
@@ -576,87 +592,114 @@ fn do_single_listener(shared: SharedState, connection_str: String, port: u16) {
     socket.set_rcvhwm(50000).unwrap();
     socket.connect(&format!("{connection_str}:{port}")).unwrap();
 
+    // Ends a run if nothing arrives for this long
+    const RUN_TIMEOUT: Duration = Duration::from_secs(2);
+    socket.set_rcvtimeo(200).unwrap();
+    let mut current: Option<ListenerRun> = None;
+    let mut last_message = Instant::now();
     while !shared.cancelled.load(Ordering::Relaxed) {
-        socket.set_rcvtimeo(200).unwrap();
-        let _ = shared.state.send((port, LifeCycleState::Ready));
-        shared.barrier.wait();
-        let messages = loop {
-            match socket.recv_multipart(0) {
-                Ok(messages) => break messages,
-                Err(zmq::Error::EAGAIN) => {
-                    // TODO: Handle case where this thread didn't start but others did
-                    continue;
+        let messages = match socket.recv_multipart(0) {
+            Ok(messages) => messages,
+            Err(zmq::Error::EAGAIN) => {
+                let timed_out = last_message.elapsed() > RUN_TIMEOUT;
+                if let Some(run) = current.take_if(|r| timed_out || r.frames == r.expected_frames) {
+                    if timed_out {
+                        info!("{port}: Timed out waiting for more images");
+                    }
+                    run.finish(&shared, port);
                 }
-                Err(x) => {
-                    warn!("Got unexpected zeroMQ error: {x}");
-                    continue;
-                }
+                continue;
+            }
+            Err(x) => {
+                warn!("Got unexpected zeroMQ error: {x}");
+                continue;
             }
         };
-        let expected_frames = shared.pv.get_frames() as usize;
-        assert_eq!(
-            messages.len(),
-            2,
-            "Got unexpected number of messages ({})",
-            messages.len()
-        );
-        let header: Header = serde_json::from_slice(messages.first().unwrap()).unwrap();
-        let _ = shared.state.send((
-            port,
-            LifeCycleState::Started {
-                acquisition: header.acquisition,
-                expected_frames,
-            },
-        ));
-        let _ = shared.state.send((
-            port,
-            LifeCycleState::Frame {
-                index: header.frame_index as usize,
-                size: messages[1].len(),
-            },
-        ));
-        socket.set_rcvtimeo(2000).unwrap();
-        // Start writing data, creating if necessary
-        let mut writer =
-            HDF5Writer::new(shared.pv.get_filename_template(), header, expected_frames);
-        writer
-            .write_frame(header.frame_index as usize, &messages[1])
-            .unwrap();
-        let mut num_images = 1;
-        // Get the rest of the images now
-        while !shared.cancelled.load(Ordering::Relaxed) && num_images < expected_frames {
-            let messages = match socket.recv_multipart(0) {
-                Ok(messages) => messages,
-                Err(zmq::Error::EAGAIN) => {
-                    info!(
-                        "{port}: Got timeout waiting for more images. Saw {} images",
-                        num_images.to_string().bright_cyan()
-                    );
-                    break;
-                }
-                Err(x) => panic!("Unexpected ~MQ err: {x}"),
-            };
-            num_images += 1;
-            let header: Header = serde_json::from_slice(messages.first().unwrap()).unwrap();
+        last_message = Instant::now();
+        let [header, data] = &messages[..] else {
+            error!("{port}: Ignoring a message with {} parts", messages.len());
+            continue;
+        };
+        let header: Header = match serde_json::from_slice(header) {
+            Ok(header) => header,
+            Err(e) => {
+                error!("{port}: Ignoring a message with a bad header: {e}");
+                continue;
+            }
+        };
+        // Images from another acquisition mean that ours is over
+        if let Some(run) = current.take_if(|r| r.acquisition != header.acquisition) {
+            run.finish(&shared, port);
+        }
+        let run = current.get_or_insert_with(|| {
+            let expected_frames = shared.pv.get_frames() as usize;
             let _ = shared.state.send((
                 port,
-                LifeCycleState::Frame {
-                    index: header.frame_index as usize,
-                    size: messages[1].len(),
+                LifeCycleState::Started {
+                    acquisition: header.acquisition,
+                    expected_frames,
                 },
             ));
-            writer
-                .write_frame(header.frame_index as usize, &messages[1])
-                .unwrap();
+            ListenerRun {
+                acquisition: header.acquisition,
+                expected_frames,
+                frames: 0,
+                extra_frames: 0,
+                // Without a file name there is nowhere to write to
+                writer: Some(shared.pv.get_filename_template())
+                    .filter(|t| t.file_name().is_some())
+                    .map(|t| HDF5Writer::new(t, header, expected_frames)),
+            }
+        });
+        let index = header.frame_index as usize;
+        if index >= run.expected_frames {
+            run.extra_frames += 1;
+            continue;
         }
-        // We have finished frames for this collection
-        writer.close();
+        if let Some(writer) = &mut run.writer {
+            match writer.write_frame(index, data) {
+                Ok(()) => {
+                    run.frames += 1;
+                    let _ = shared.state.send((
+                        port,
+                        LifeCycleState::Frame {
+                            acquisition: run.acquisition,
+                            size: data.len(),
+                        },
+                    ));
+                }
+                Err(e) => {
+                    error!("{port}: Not writing any more of this acquisition: {e:#}");
+                    run.writer = None;
+                }
+            }
+        }
+    }
+    if let Some(run) = current {
+        run.finish(&shared, port);
+    }
+}
+
+/// One listener's part in a run
+struct ListenerRun {
+    acquisition: u32,
+    expected_frames: usize,
+    /// Images written
+    frames: usize,
+    extra_frames: usize,
+    /// None if it has failed
+    writer: Option<HDF5Writer>,
+}
+
+impl ListenerRun {
+    fn finish(self, shared: &SharedState, port: u16) {
+        drop(self.writer); // closes the file
         let _ = shared.state.send((
             port,
             LifeCycleState::Complete {
-                total_frames: num_images,
+                acquisition: self.acquisition,
+                extra_frames: self.extra_frames,
             },
         ));
-        shared.barrier.wait();
     }
 }

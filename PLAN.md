@@ -328,7 +328,8 @@ no harm **provided their slots are zeroed** (see step 2).
      with an error); no writer; IOC stopped and restarted.
    - A run ends for a stream shortly after its last expected image, or when packets stop.
      The rules, including late packets and counter restarts, are in `src/live/run.rs`.
-   - Not tested: with `morgul-writer`, or with a counter that carries on between runs on the
+   - Tested with `morgul-writer` later, including nine silent streams; files checked with h5py.
+   - Not tested: with a counter that carries on between runs on the
      NIC (unit tests only).
    - `epicars` mixed up PVs that share a connection. Fixed on the branch the submodule now
      points to, https://github.com/ndevenish/epicars/pull/3. Point it at `refactor_client`
@@ -341,21 +342,16 @@ no harm **provided their slots are zeroed** (see step 2).
 5. **Compare with C++, then real hardware.** Run the same raw frames through both and
    require identical output. Then one real module, then all 18. Needs the switch fix.
 
-The writer bugs below can be fixed at any point, but before step 5. The barrier one belongs
-with step 4: a missing module must not hang the writer.
 
 ## Known bugs
 
-`src/bin/morgul-writer.rs`:
+`src/bin/morgul-writer.rs`. Fixed 2026-12-22: module numbers and image shape did not match
+the Python writer; a silent stream hung the others; a file error or an extra image stopped
+the whole writer. It now refuses to start without the HDF5 bitshuffle plugin. Left:
 
-- Line 105: module index is `det_shape.0 * row + column`; the Python writer uses
-  `detshape[1] * column + row`. For the 9M that is `3*row + column` against
-  `12*column + row`, so files get different module numbers. Match Python.
-- Lines 583-589, 661: if one stream gets no data, the others wait at the barrier
-  forever.
 - The `Ready`, `NumCaptured` and `Subfolder` PVs are served but nothing uses them.
-- Lines 401, 415: `frames_seen` is zeroed before the "Collection complete" message, so
-  it always reports 0 frames.
+- `exptime` in the files is `expLength * 1e-9`, as in the Python writer. The header counts in
+  units of 100 ns, so it looks 100 times too small in both. To be confirmed.
 
 ## Open questions
 
