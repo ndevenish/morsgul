@@ -17,7 +17,8 @@ and hardware results; these crates follow it.
     seeded lossy/reordered streams. Bit-identical to the C++ versions (pinned by
     `tests/assembly.rs::pattern_matches_cpp`), so it can verify traffic from the
     C++ `tx_probe`.
-  - `landing`: the `SlotSource` trait and the software `LandingRing`.
+  - `tracker`: works out from packet headers which slots each frame landed in.
+  - `landing`: the `PacketRing` and `SlotSource` traits and the software `LandingRing`.
   - `assembler`: in-place / repair frame assembly.
   - `bin/model-probe`: same output as the C++ `model_probe`.
 - `rxverbs`: the hardware side, on raw `rdma-mummy-sys` verbs (re-exported as
@@ -27,8 +28,10 @@ and hardware results; these crates follow it.
     header is aligned), MAC + UDP-port flow rule, optional mirrored memfd ring,
     optional payload ring in GPU memory (`payload_cuda`).
     Implements `SlotSource`, so the assembler runs on it unchanged.
+  - `gpu.rs`: `GpuAssembler`, frame assembly when the payload ring is in GPU memory;
+    `kernels/gather.cu` copies the frames that did not land in order.
   - `cuda.rs`: CUDA via the `cudarc` crate, plus dma-buf export (see the GPU section).
-  - `bin/rx-probe`: same options and summary as the C++ `rx_probe`.
+  - `bin/rx-probe`: same options and summary as the C++ `rx_probe`, plus `--cuda`.
   - `bin/gpu-bench`: receive into host or GPU memory with GPU checking and morgul's
     correction kernel, and kernel timing (see the GPU section).
   - `kernels/bench.cu`: the CUDA kernels, built to PTX by `build.rs` (needs `nvcc`).

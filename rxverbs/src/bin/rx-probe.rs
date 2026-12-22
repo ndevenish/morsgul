@@ -17,10 +17,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rxring::assembler::AssemblerStats;
-use rxring::header::{PACKETS_PER_FRAME, PAYLOAD_BYTES, WIRE_PACKET_BYTES};
+use rxring::header::{FRAME_BYTES, PACKETS_PER_FRAME, PAYLOAD_BYTES, WIRE_PACKET_BYTES};
 use rxring::pattern::{check_payload, is_zero_payload};
 use rxring::{Assembler, Frame};
-use rxverbs::{POLL_BATCH, RdmaConfig, RdmaRing};
+use rxverbs::cuda::{self, cudarc};
+use rxverbs::{GpuAssembler, GpuFrame, POLL_BATCH, RdmaConfig, RdmaRing};
 
 static SIGNALLED: AtomicBool = AtomicBool::new(false);
 
@@ -96,6 +97,13 @@ fn worker(cfg: RdmaConfig, core: Option<usize>, sh: &Shared, ctr: &Counters) -> 
         ..Default::default()
     };
     pin_to_core(core);
+    if cfg.payload_cuda {
+        if let Err(e) = gpu_worker(&cfg, sh, ctr, &mut res) {
+            res.error = Some(e.to_string());
+            sh.stop.store(true, Relaxed);
+        }
+        return res;
+    }
     let ring = match RdmaRing::new(&cfg) {
         Ok(r) => r,
         Err(e) => {
@@ -152,11 +160,67 @@ fn worker(cfg: RdmaConfig, core: Option<usize>, sh: &Shared, ctr: &Counters) -> 
     res
 }
 
+/// The same, with the pixels in GPU memory. Frames to verify are copied back to
+/// the CPU, which waits for the GPU.
+fn gpu_worker(
+    cfg: &RdmaConfig,
+    sh: &Shared,
+    ctr: &Counters,
+    res: &mut StreamResult,
+) -> std::io::Result<()> {
+    let ctx = cudarc::driver::CudaContext::new(0).map_err(cuda::err)?;
+    let stream = ctx.new_stream().map_err(cuda::err)?;
+    let mut asm = GpuAssembler::new(RdmaRing::new(cfg)?, stream)?;
+
+    let (mut seen, mut verified, mut corrupt) = (0u64, 0u64, 0u64);
+    let mut pixels = vec![0u8; FRAME_BYTES];
+    let mut sink = |f: &GpuFrame<'_>| {
+        seen += 1;
+        ctr.frames.store(seen, Relaxed);
+        if sh.verify_every == 0 || !seen.is_multiple_of(sh.verify_every) {
+            return Ok(());
+        }
+        f.stream.synchronize().map_err(cuda::err)?;
+        // SAFETY: `data` is FRAME_BYTES long, and valid while we are in the sink
+        unsafe { cudarc::driver::result::memcpy_dtoh_sync(&mut pixels, f.data) }
+            .map_err(cuda::err)?;
+        let payload_frame = if sh.static_payload {
+            0
+        } else {
+            f.header.frame_number
+        };
+        verified += 1;
+        corrupt += !frame_ok(payload_frame, f.packet_mask, &pixels) as u64;
+        Ok(())
+    };
+
+    let mut slots = [0u64; POLL_BATCH];
+    while !sh.stop.load(Relaxed) {
+        let n = asm.ring_mut().poll(&mut slots)?;
+        if n > 0 {
+            sh.started.store(true, Relaxed);
+            sh.last_packet_ns.store(sh.now_ns(), Relaxed);
+            ctr.packets.fetch_add(n as u64, Relaxed);
+        }
+        for &k in &slots[..n] {
+            asm.on_completion(k);
+        }
+        asm.process(&mut sink)?;
+    }
+    asm.end_acquisition(&mut sink)?;
+    res.packets = asm.ring().polled();
+    res.wrong_size = asm.ring().wrong_size_packets();
+    res.stats = *asm.stats();
+    (res.frames, res.verified, res.corrupt) = (seen, verified, corrupt);
+    Ok(())
+}
+
 fn usage() -> ! {
     eprintln!(
-        "usage: rx-probe --netdev IF [--port N] [--streams N] [--slots N] [--no-mirror] [--payload-node N]\n\
+        "usage: rx-probe --netdev IF [--port N] [--streams N] [--slots N] [--no-mirror | --cuda] [--payload-node N]\n\
          \x20               [--first-core C] [--seconds S] [--idle S]\n\
          \x20               [--verify | --verify-every N] [--static-payload]\n\
+         \x20 --cuda           receive into GPU memory, and assemble frames there\n\
          \x20 --streams N      N threads on ports PORT..PORT+N-1\n\
          \x20 --payload-node N bind payload ring pages to NUMA node N (they migrate off GH200 HBM at registration)\n         \x20 --seconds S      stop after S seconds (default: run until idle or Ctrl-C)\n\
          \x20 --idle S         once traffic has started, stop after S seconds of silence (default 2)\n\
@@ -184,6 +248,7 @@ fn main() {
             "--streams" => streams = num(args.next()),
             "--slots" => cfg.slots = num(args.next()),
             "--no-mirror" => cfg.mirrored = false,
+            "--cuda" => (cfg.payload_cuda, cfg.mirrored) = (true, false),
             "--payload-node" => cfg.payload_node = Some(num(args.next())),
             "--first-core" => first_core = Some(num(args.next())),
             "--seconds" => seconds = num(args.next()),
@@ -228,7 +293,11 @@ fn main() {
         cfg.udp_port,
         cfg.udp_port as usize + streams - 1,
         cfg.slots,
-        if cfg.mirrored { "mirrored" } else { "plain" }
+        match (cfg.payload_cuda, cfg.mirrored) {
+            (true, _) => "GPU",
+            (_, true) => "mirrored",
+            _ => "plain",
+        }
     );
     let _ = std::io::stdout().flush();
 

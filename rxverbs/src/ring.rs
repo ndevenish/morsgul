@@ -684,6 +684,17 @@ impl SlotSource for RdmaRing {
     }
 }
 
+impl crate::gpu::DeviceRing for RdmaRing {
+    fn slots(&self) -> usize {
+        self.slots
+    }
+    /// Also valid for a ring in host memory, which the GPU can read on this
+    /// platform (though much more slowly)
+    fn payload_base(&self) -> u64 {
+        self.payload_base as u64
+    }
+}
+
 impl Drop for RdmaRing {
     /// Reverse order of creation; safe on a partly constructed ring
     fn drop(&mut self) {

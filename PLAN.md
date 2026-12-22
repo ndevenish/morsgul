@@ -99,8 +99,8 @@ One stream shown; there are 36, each with its own ring, two threads and ZMQ port
 morsgul/
   Cargo.toml            existing package, now also the workspace root
   epicars/              submodule, unchanged apart from a connection status
-  rxring/               from rxproto-rs; assembler changed in step 2
-  rxverbs/              from rxproto-rs; plus its probes and benchmarks
+  rxring/               from rxproto-rs; packet tracking, CPU assembler, test patterns
+  rxverbs/              from rxproto-rs; NIC ring, GPU assembler, probes, benchmarks
   morgul-gpu/           new: kernels (.cu to PTX), gain maps, pedestal library
   src/utils.rs          kept; its SlsDetectorHeader is replaced by rxring's
   src/live/             new: settings, stream, output, coordinator
@@ -263,13 +263,23 @@ no harm **provided their slots are zeroed** (see step 2).
    sets), same `rx-probe` summary with loss and reordering (and the same as the software
    model), and the same line rate. 199.6 Gb/s over two ports with no loss.
    Plain cargo commands and the pre-commit hooks now cover all three crates.
-2. **Assembler on GPU memory.** Today it cannot drive a GPU ring: `contiguous()` returns
-   `None`, so every frame goes to the CPU repair path, which panics. Make it output slot
-   positions, a packet mask and the frame's `daq_info`. In-order frames are used in place; others, including
-   frames that wrap the end of the ring, are gathered into a spare GPU buffer. Zero the
-   missing packets, or old data shows through. Also add a reset between acquisitions:
-   if the frame counter goes back, every packet is currently counted as late.
-   *Done when* lossy, reordered streams give the same result as the software model.
+2. **Assembler on GPU memory. Done 2026-12-22.** `rxring::FrameTracker` works out from the
+   headers which slots each frame landed in. `rxring::Assembler` (CPU) and
+   `rxverbs::GpuAssembler` both use it. The GPU one passes a sink the frame's header
+   (so `daq_info` too), packet mask and device address. In-order frames are used in place;
+   others, including frames that wrap the end of the ring, are gathered by a kernel into
+   one scratch buffer with missing packets zeroed. Slots are released when the GPU has
+   finished with the frame. `end_acquisition` lets the frame counter restart.
+   - All GPU work on a frame must be on the assembler's CUDA stream: that ordering is what
+     makes one scratch buffer enough.
+   - Tested against the CPU assembler (`rxverbs/tests/gpu_assembly.rs`, no NIC needed) and
+     on the NIC (`rx-probe --cuda`): same result as the software model for a lossy,
+     reordered stream with every byte checked; 9 streams at 76 Gb/s with 12% of frames
+     incomplete, nothing lost in the receiver; 199.6 Gb/s over two ports with no loss. No
+     correction kernel was running in these.
+   - Not handled: packets still arriving from the last run after `end_acquisition`, and a
+     frame counter that restarts without it being called (every packet would be counted as
+     late). Step 3 decides when a run has ended, so it must cover both.
 3. **New live binary, raw mode.** Each stream's thread polls, assembles, launches GPU work
    and releases slots when it finishes; a second thread does LZ4 and ZMQ. Include the
    settings freeze, GPU bitshuffle, and loss reporting from the RDMA `out_of_buffer`

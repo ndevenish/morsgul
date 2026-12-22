@@ -202,11 +202,6 @@ impl FrameTracker {
         self.next_expected = None;
     }
 
-    /// The next finished frame, without taking it
-    pub fn peek(&self) -> Option<&TrackedFrame> {
-        self.ready.front()
-    }
-
     /// Take the next finished frame
     pub fn pop(&mut self) -> Option<TrackedFrame> {
         self.ready.pop_front()
@@ -367,7 +362,7 @@ mod tests {
     fn ending_delivers_an_incomplete_last_frame() {
         let mut t = FrameTracker::new();
         t.packet(0, &make_header(9, 0));
-        assert!(t.peek().is_none());
+        assert!(t.pop().is_none());
         t.end_acquisition();
         let f = t.pop().unwrap();
         assert_eq!((f.packet_mask, f.in_order), (1, None));
