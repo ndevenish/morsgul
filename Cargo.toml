@@ -1,3 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["rxring", "rxverbs"]
+# So that plain cargo commands and the pre-commit hooks cover every crate
+default-members = [".", "rxring", "rxverbs"]
+# A submodule with its own lockfile and lints, used only as a dependency
+exclude = ["epicars"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+
 [package]
 name = "morsgul"
 version = "0.1.0"
@@ -30,3 +43,10 @@ nix = { version = "0.30.1", features = ["socket", "uio"] }
 socket2 = { version = "0.6.0", features = ["all"] }
 libc = "0.2.176"
 cuda_std = "0.2.2"
+
+[profile.release]
+debug = 1
+
+# The rxring tests push hundreds of MB of pattern data through the model
+[profile.test]
+opt-level = 2

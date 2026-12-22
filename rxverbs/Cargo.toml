@@ -1,0 +1,12 @@
+[package]
+name = "rxverbs"
+description = "rdma-core raw-packet receive ring for rxring"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rdma-mummy-sys = "0.2.6"
+rxring = { path = "../rxring" }
+libc = "0.2.176"
+cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-13000"] }
