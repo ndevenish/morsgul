@@ -450,6 +450,10 @@ no harm **provided their slots are zeroed** (see step 2).
      stream looked at, the very first image is about 100 ADU low.
    - Gain 0 pedestals fall by about 300 to 900 ADU from 1 ms to 0.5 ms, most where they were high:
      leakage current, or light getting in.
+   - **2 kHz from the 9M, 2026-12-22.** 0.5 ms exposure and period (1.99 kHz), Normal mode, 100000
+     images in 50 s: 3.6 million images received, none incomplete, fullest ring 3.5%. 338000 were
+     then lost because `morgul-check` stopped reading 16 streams, by holding their locks while it
+     waited for another. Fixed, and tested with 36 streams of recorded images at 2 kHz for 20 s.
    - The detector numbers its modules along each row. We had assumed down each column, but
      only in checks and in the test sender. The receiver now takes the position of each stream
      from the headers, and reports an error if it changes or two streams have the same one.

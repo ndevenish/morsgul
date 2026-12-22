@@ -36,7 +36,8 @@ struct Args {
     /// Angstrom, for --signal
     #[arg(long, default_value_t = 1.0)]
     wavelength: f64,
-    /// Check the pixels of one image in this many
+    /// Check the pixels of one image in this many, or 0 for none. Images from a real
+    /// detector do not have the pattern that this looks for.
     #[arg(long, default_value_t = 1)]
     verify_every: u64,
     /// Save every message to files in this directory, instead of checking the pixels.
@@ -67,6 +68,14 @@ struct Header {
 #[derive(Default)]
 struct Seen {
     indices: BTreeSet<u64>,
+    summary: Summary,
+}
+
+#[derive(Default, Clone)]
+struct Summary {
+    images: u64,
+    first: u64,
+    final_index: u64,
     /// (row, column)
     positions: BTreeSet<(u16, u16)>,
     repeated: u64,
@@ -76,6 +85,26 @@ struct Seen {
     packets_missing: u64,
     bytes: u64,
     last: Option<Instant>,
+}
+
+impl Seen {
+    fn add(&mut self, header: &Header, bytes: usize) {
+        let index = header.frame_index;
+        let is_new = self.indices.insert(index);
+        let s = &mut self.summary;
+        s.first = if s.images == 0 {
+            index
+        } else {
+            s.first.min(index)
+        };
+        s.final_index = s.final_index.max(index);
+        s.images += is_new as u64;
+        s.repeated += !is_new as u64;
+        s.positions.insert((header.row, header.column));
+        s.corrected += header.corrected as u64;
+        s.bytes += bytes as u64;
+        s.last = Some(Instant::now());
+    }
 }
 
 /// What a corrected image should be: the dark image is the same as in the pedestal
@@ -133,13 +162,12 @@ fn check_stream(args: &Args, stream: u16, runs: &Mutex<BTreeMap<u32, Seen>>) -> 
             expected = expected_photons(args, position)?;
         }
         last_position = Some(position);
-        let mut runs = runs.lock().unwrap();
-        let run = runs.entry(header.acquisition).or_default();
-        run.last = last;
-        run.positions.insert(position);
-        run.bytes += chunk.len() as u64;
-        run.repeated += !run.indices.insert(header.frame_index) as u64;
-        run.corrected += header.corrected as u64;
+        let id = header.acquisition;
+        // The main thread wants this lock too, so do not check the pixels while we have it
+        let update = |change: &dyn Fn(&mut Seen)| {
+            change(runs.lock().unwrap().entry(id).or_default());
+        };
+        update(&|seen| seen.add(&header, chunk.len()));
         received += 1;
         if let Some(dir) = &args.record {
             // Native lengths of the two parts, then the parts
@@ -154,13 +182,18 @@ fn check_stream(args: &Args, stream: u16, runs: &Mutex<BTreeMap<u32, Seen>>) -> 
             file.write_all(chunk)?;
             continue;
         }
-        if !received.is_multiple_of(args.verify_every) {
+        // Without --signal, we do not know what a corrected image should be
+        let unknown = header.corrected && expected.is_none();
+        if unknown || !received.is_multiple_of(args.verify_every) {
             continue;
         }
         let image = morgul_gpu::decompress(chunk)?;
         if let (true, Some(expected)) = (header.corrected, &expected) {
-            run.verified += 1;
-            run.corrupt += (image != *expected) as u64;
+            let corrupt = image != *expected;
+            update(&|seen| {
+                seen.summary.verified += 1;
+                seen.summary.corrupt += corrupt as u64;
+            });
             continue;
         }
         if args.signal.is_some() {
@@ -171,8 +204,8 @@ fn check_stream(args: &Args, stream: u16, runs: &Mutex<BTreeMap<u32, Seen>>) -> 
         } else {
             args.first_frame + header.frame_index
         };
-        run.verified += 1;
         let mut good = true;
+        let mut missing = 0;
         for (p, data) in cast_slice::<u16, u8>(&image)
             .as_chunks::<PAYLOAD_BYTES>()
             .0
@@ -180,12 +213,16 @@ fn check_stream(args: &Args, stream: u16, runs: &Mutex<BTreeMap<u32, Seen>>) -> 
             .enumerate()
         {
             if is_zero_payload(data) {
-                run.packets_missing += 1;
+                missing += 1;
             } else {
                 good &= check_payload(sent_as, p as u32, data).is_none();
             }
         }
-        run.corrupt += !good as u64;
+        update(&|seen| {
+            seen.summary.verified += 1;
+            seen.summary.corrupt += !good as u64;
+            seen.summary.packets_missing += missing;
+        });
     }
 }
 
@@ -214,7 +251,7 @@ fn main() -> Result<()> {
     );
 
     // How many images each run had when we last reported it, and whether they were good
-    let mut reported = BTreeMap::<u32, (usize, bool)>::new();
+    let mut reported = BTreeMap::<u32, (u64, bool)>::new();
     loop {
         // Before looking at the results, so that the last look is at all of them
         let finished = threads.iter().all(|(_, t)| t.is_finished());
@@ -225,11 +262,16 @@ fn main() -> Result<()> {
             result.with_context(|| format!("stream {i}"))?;
         }
 
-        let streams: Vec<_> = streams.iter().map(|s| s.lock().unwrap()).collect();
-        let ids: BTreeSet<u32> = streams.iter().flat_map(|s| s.keys().copied()).collect();
-        for id in ids {
-            let run: Vec<&Seen> = streams.iter().filter_map(|s| s.get(&id)).collect();
-            let images = run.iter().map(|s| s.indices.len()).sum();
+        // One lock at a time: a stream has to wait while we have its lock, and we may have to
+        // wait a long time for the lock of a busy one
+        let mut runs = BTreeMap::<u32, Vec<Summary>>::new();
+        for stream in &streams {
+            for (id, seen) in stream.lock().unwrap().iter() {
+                runs.entry(*id).or_default().push(seen.summary.clone());
+            }
+        }
+        for (id, run) in runs {
+            let images = run.iter().map(|s| s.images).sum();
             let last = run.iter().filter_map(|s| s.last).max();
             let quiet = last.is_some_and(|t| t.elapsed() > RUN_OVER);
             let is_new = reported.get(&id).is_none_or(|(n, _)| *n != images);
@@ -237,7 +279,6 @@ fn main() -> Result<()> {
                 reported.insert(id, (images, report(id, &run)));
             }
         }
-        drop(streams);
         if finished {
             break;
         }
@@ -250,16 +291,16 @@ fn main() -> Result<()> {
 }
 
 /// Print what became of a run. Returns whether it was good.
-fn report(run: u32, streams: &[&Seen]) -> bool {
-    let sum = |f: fn(&Seen) -> u64| streams.iter().map(|s| f(s)).sum::<u64>();
-    let first = streams.iter().filter_map(|s| s.indices.first()).min();
-    let last = streams.iter().filter_map(|s| s.indices.last()).max();
+fn report(run: u32, streams: &[Summary]) -> bool {
+    let sum = |f: fn(&Summary) -> u64| streams.iter().map(f).sum::<u64>();
+    let first = streams.iter().map(|s| s.first).min();
+    let last = streams.iter().map(|s| s.final_index).max();
     println!(
         "run {run}: {} streams, {} images (index {}-{}), {} repeated, {} corrected, {:.2} GB; checked {}: {} corrupt, {} packets missing",
         streams.len(),
-        sum(|s| s.indices.len() as u64),
-        first.unwrap_or(&0),
-        last.unwrap_or(&0),
+        sum(|s| s.images),
+        first.unwrap_or(0),
+        last.unwrap_or(0),
         sum(|s| s.repeated),
         sum(|s| s.corrected),
         sum(|s| s.bytes) as f64 / 1e9,
