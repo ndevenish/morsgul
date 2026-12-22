@@ -417,7 +417,8 @@ no harm **provided their slots are zeroed** (see step 2).
    - **First packets from the 9M, 2026-12-22.** 100 frames at 500 Hz, chips off: 35 of 36
      streams, every image complete. Nothing came from M625 half 1 (module 8, second
      interface, UDP port 30017), and the NIC did not see its packets either.
-     A later run with the fixes below: 3500 images saved, 0.7 s, and no other errors.
+     The switch had turned that link off, for going up and down too often (link flap
+     protection). With it on again: all 36 streams, 3600 images, no errors.
    - The detector numbers its modules along each row. We had assumed down each column, but
      only in checks and in the test sender. The receiver now takes the position of each stream
      from the headers, and reports an error if it changes or two streams have the same one.
