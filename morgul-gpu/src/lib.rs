@@ -2,6 +2,7 @@
 //! kernels, then compression on the CPU.
 
 mod compress;
+mod decompress;
 
 use std::io;
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use rxverbs::cuda::cudarc::nvrtc::Ptx;
 use rxverbs::cuda::err;
 
 pub use compress::{Compressor, MAX_COMPRESSED_BYTES};
+pub use decompress::decompress;
 
 /// Images are shuffled and compressed in blocks of this many bytes
 pub const BLOCK_BYTES: usize = 8192;

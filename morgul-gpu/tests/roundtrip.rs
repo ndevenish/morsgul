@@ -1,6 +1,6 @@
 //! Shuffle on the GPU and compress on the CPU, then undo both with separate code
 
-use morgul_gpu::{BLOCK_BYTES, Bitshuffle, Compressor, MAX_COMPRESSED_BYTES};
+use morgul_gpu::{BLOCK_BYTES, Bitshuffle, Compressor, MAX_COMPRESSED_BYTES, decompress};
 use rxring::header::FRAME_BYTES;
 use rxverbs::cuda::cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};
 
@@ -48,29 +48,6 @@ fn images() -> Vec<Vec<u16>> {
     ]
 }
 
-fn decompress(data: &[u8]) -> Vec<u8> {
-    assert_eq!(data[..8], (FRAME_BYTES as u64).to_be_bytes());
-    assert_eq!(data[8..12], (BLOCK_BYTES as u32).to_be_bytes());
-    let mut rest = &data[12..];
-    let mut out = Vec::new();
-    while !rest.is_empty() {
-        let n = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
-        let mut block = vec![0u8; BLOCK_BYTES];
-        let got = unsafe {
-            lz4_sys::LZ4_decompress_safe(
-                rest[4..4 + n].as_ptr().cast(),
-                block.as_mut_ptr().cast(),
-                n as i32,
-                BLOCK_BYTES as i32,
-            )
-        };
-        assert_eq!(got as usize, BLOCK_BYTES);
-        out.extend(block);
-        rest = &rest[4 + n..];
-    }
-    out
-}
-
 #[test]
 fn compresses_to_the_filter_layout() {
     let mut c = Compressor::new();
@@ -78,7 +55,8 @@ fn compresses_to_the_filter_layout() {
         let shuffled = bitshuffle(&image);
         let compressed = c.compress(&shuffled).unwrap();
         assert!(compressed.len() <= MAX_COMPRESSED_BYTES);
-        assert!(decompress(compressed) == shuffled);
+        assert!(decompress(compressed).unwrap() == image);
+        assert!(decompress(&compressed[..compressed.len() - 1]).is_err());
     }
 }
 

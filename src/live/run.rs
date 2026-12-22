@@ -13,6 +13,8 @@ use super::settings::{Frozen, RunSettings};
 
 /// How many frames late a packet can be. The same as the assembler allows.
 const STRAGGLE: u64 = rxring::LOOKBACK;
+/// The shortest time between two runs
+const PAUSE: Duration = Duration::from_millis(20);
 /// How long after a run stragglers from it can still turn up
 const STRAGGLE_TIME: Duration = Duration::from_secs(1);
 
@@ -182,9 +184,8 @@ impl Membership {
         let restarted = frame + STRAGGLE < self.newest.max(run.first_frame);
         // More images than expected are from a new run only if there was a pause.
         // Otherwise the expected number is wrong, and it is still the same run.
-        let too_many = !run.expects(frame)
-            && frame > self.newest
-            && gap > (self.longest_gap * 3).max(Duration::from_millis(20));
+        let too_many =
+            !run.expects(frame) && frame > self.newest && gap > (self.longest_gap * 3).max(PAUSE);
         if restarted || too_many {
             return Verdict::NewRun;
         }
@@ -212,9 +213,17 @@ impl Membership {
 
     /// Have packets stopped for long enough that the run must be over? Allows for
     /// images that are far apart, going by `exposure` and by how it went so far.
-    pub fn timed_out(&self, now: Instant, exposure: Duration) -> bool {
-        let slowest = self.longest_gap.max(exposure);
-        self.run.is_some() && now - self.last_packet > self.timeout.max(slowest * 3)
+    ///
+    /// `complete` if we have the last image expected. There is still a short wait
+    /// then, in case there are more images than expected.
+    pub fn timed_out(&self, now: Instant, exposure: Duration, complete: bool) -> bool {
+        let slowest = self.longest_gap.max(exposure) * 3;
+        let limit = if complete {
+            slowest.clamp(PAUSE, 5 * PAUSE)
+        } else {
+            slowest.max(self.timeout)
+        };
+        self.run.is_some() && now - self.last_packet > limit
     }
 
     /// Our part in the run is over
@@ -411,13 +420,14 @@ mod tests {
         let mut a = Stream::new(&runs);
         a.get(1);
         a.wait(900);
-        assert!(!a.0.timed_out(a.1, Duration::from_millis(800)));
-        assert!(a.0.timed_out(a.1, Duration::ZERO));
+        assert!(!a.0.timed_out(a.1, Duration::from_millis(800), false));
+        assert!(a.0.timed_out(a.1, Duration::ZERO, false));
         // One gap that long has been seen, so now it is allowed for
         a.get(2);
         a.wait(900);
-        assert!(!a.0.timed_out(a.1, Duration::ZERO));
+        assert!(!a.0.timed_out(a.1, Duration::ZERO, false));
+        assert!(a.0.timed_out(a.1, Duration::ZERO, true));
         a.wait(2000);
-        assert!(a.0.timed_out(a.1, Duration::ZERO));
+        assert!(a.0.timed_out(a.1, Duration::ZERO, false));
     }
 }

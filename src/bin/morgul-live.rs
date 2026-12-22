@@ -1,469 +1,316 @@
-use clap::Parser;
-use epicars::client::Watcher;
-use itertools::multizip;
-use morsgul::pvs::{MetaPv, MetaPvOptions};
-use morsgul::utils::{SlsDetectorHeader, SlsDetectorType, get_interface_addreses_with_prefix};
-use nix::errno::Errno;
-use nix::sys::socket::{
-    ControlMessageOwned, MsgFlags, RecvMsg, SockaddrStorage, recvmsg, setsockopt, sockopt,
-};
+//! Receive images from the detector, and send them on to be written.
+//!
+//! See PLAN.md. Images are only passed on raw for now: correction is not done yet.
 
-use socket2::{Domain, Socket, Type};
-use std::io::{self, IoSliceMut, Write};
-use std::iter;
-use std::net::{SocketAddr, UdpSocket};
-use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::sync::mpsc::Sender;
-use thread_priority::set_current_thread_priority;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::Duration;
 
-use std::thread::{self};
-use std::time::{Duration, Instant};
-
-const LISTENERS_PER_PORT: usize = 9;
-const MODULE_SIZE_X: usize = 1024;
-const MODULE_SIZE_Y: usize = 256;
-const NUM_PIXELS: usize = MODULE_SIZE_X * MODULE_SIZE_Y;
-const BIT_DEPTH: usize = 2;
-const THREAD_IMAGE_BUFFER_LENGTH: usize = 10;
-
-struct ReceiveImage {
-    frame_number: u64,
-    header: SlsDetectorHeader,
-    received_packets: usize,
-    data: Box<[u8]>,
-}
-
-impl std::fmt::Debug for ReceiveImage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReceiveImage")
-            .field("frame_number", &self.frame_number)
-            .field("header", &self.header)
-            .field("received_packets", &self.received_packets)
-            .finish()
-    }
-}
+use anyhow::{Context, Result, bail};
+use clap::{Parser, ValueEnum};
+use morsgul::live::coordinator::{Coordinator, Event};
+use morsgul::live::output::{self, HostImage, OutputConfig};
+use morsgul::live::run::{Membership, Runs};
+use morsgul::live::settings::SettingsMonitor;
+use morsgul::live::stream::{self, Progress, StreamGpu};
+use morsgul::pvs::MetaPvOptions;
+use morsgul::utils::{check_raw_permission, interfaces_with_prefix};
+use nix::sched::{CpuSet, sched_getaffinity, sched_setaffinity};
+use nix::unistd::Pid;
+use rxverbs::RdmaConfig;
+use rxverbs::cuda::cudarc::driver::CudaContext;
+use time::macros::format_description;
+use tracing::{info, level_filters::LevelFilter, warn};
+use tracing_subscriber::fmt::time::LocalTime;
 
 #[derive(Parser, Debug)]
-#[command(version, about, long_about=None)]
+#[command(version, about)]
 struct Args {
-    #[arg(long, short, default_value = "30000")]
+    /// Network interface to receive on. Repeat for more, in order of UDP port.
+    /// [default: every interface with an address starting 192]
+    #[arg(long = "netdev", value_name = "IFACE")]
+    netdevs: Vec<String>,
+    /// Streams on each interface
+    #[arg(long, default_value_t = 9)]
+    streams: u16,
+    /// UDP port of the first stream. The others follow it.
+    #[arg(long, short, default_value_t = 30000)]
     udp_port: u16,
+    /// Port to send the first stream's images from. The others follow it.
+    #[arg(long, default_value_t = 31001)]
+    zmq_port: u16,
+    /// Only for the messages to the writer
+    #[arg(long, value_enum, default_value_t = Detector::Jf9m)]
+    detector: Detector,
+    /// Core for the first receive thread, which it uses all of. The others follow it.
+    #[arg(long, default_value_t = 0)]
+    first_core: usize,
+    /// Packets each stream's receive ring holds. A multiple of 64.
+    #[arg(long, default_value_t = 4096)]
+    slots: usize,
+    /// Images each stream can hold while they wait to be compressed
+    #[arg(long, default_value_t = 64)]
+    buffers: usize,
+    /// Compressed images each stream can queue for the writer
+    #[arg(long, default_value_t = 10000)]
+    send_queue: i32,
+    /// Seconds to wait for the writer when that queue is full, before giving up on
+    /// sending the rest of the run
+    #[arg(long, default_value_t = 10.0)]
+    send_timeout: f32,
+    /// A run ends if there are no packets for this many milliseconds, or for three
+    /// times the longest gap between images so far
+    #[arg(long, default_value_t = 500)]
+    end_timeout: u64,
     #[command(flatten)]
     pvs: MetaPvOptions,
-    // #[arg(default_value = "36")]
-    // listeners: u16,
+    /// Show debug output
+    #[arg(short, action = clap::ArgAction::Count)]
+    verbose: u8,
 }
 
-fn allocate_image_buffer() -> Box<[u8]> {
-    let mut empty_image = Vec::with_capacity(NUM_PIXELS * BIT_DEPTH);
-    empty_image.resize(MODULE_SIZE_X * MODULE_SIZE_Y * BIT_DEPTH, 0u8);
-    empty_image.into_boxed_slice()
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum Detector {
+    Jf1m,
+    Jf9m,
 }
 
-static ACQUISITION_NUMBER: AtomicUsize = AtomicUsize::new(0usize);
-
-#[derive(Debug, Default)]
-struct AcquisitionStats {
-    /// How many images have we seen at least one packet for
-    images_seen: usize,
-    /// How many images received all packet data
-    complete_images: usize,
-    /// How many packets were we expecting but didn't arrive
-    packets_dropped: usize,
-    /// How many packets did we get too late to assemble
-    out_of_order: usize,
-    /// How low did the image buffer queue length get?
-    #[allow(dead_code)]
-    min_spare_image_buffers: Option<usize>,
-}
-
-/// For reporting ongoing progress/statistics to a central thread
-#[derive(Debug)]
-enum AcquisitionLifecycleState {
-    /// An acquisition task is starting, along with the acquisition ID
-    Starting {
-        acquisition_number: usize,
-        expected_images: usize,
-    },
-    ImageReceived {
-        #[allow(dead_code)]
-        image_number: usize,
-        dropped_packets: usize,
-    },
-    /// An acquisition was ended by a thread
-    Ended(AcquisitionStats),
-}
-
-/// Start a UDP socket, with custom options
-///
-/// At the moment this is just
-///   - Turn on RX
-fn start_socket(address: SocketAddr, buffer_size: usize) -> std::io::Result<UdpSocket> {
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
-    socket.set_recv_buffer_size(buffer_size)?;
-    socket.bind(&address.into())?;
-    setsockopt(&socket, sockopt::RxqOvfl, &1)?;
-    Ok(socket.into())
-}
-
-trait RecvMessageWrapper {
-    fn get_dropped_packets(&self) -> nix::Result<usize>;
-}
-impl<'a, 's, S> RecvMessageWrapper for RecvMsg<'a, 's, S> {
-    fn get_dropped_packets(&self) -> nix::Result<usize> {
-        for cmsg in self.cmsgs()? {
-            if let ControlMessageOwned::RxqOvfl(count) = cmsg {
-                return Ok(count as usize);
-            }
-        }
-        Ok(0)
-    }
-}
-
-struct Receiver {
-    spare_buffers: Vec<Box<[u8]>>,
-    state_reporter: Sender<(u16, AcquisitionLifecycleState)>,
-    expected_image_count: Watcher<i32>,
-    udp_port: u16,
-}
-
-impl Receiver {
-    fn start(
-        port: u16,
-        state_reporter: Sender<(u16, AcquisitionLifecycleState)>,
-        expected_images: Watcher<i32>,
-    ) -> ! {
-        // Build the image data buffers we will use
-        let spare_images: Vec<_> = std::iter::repeat_n((), THREAD_IMAGE_BUFFER_LENGTH)
-            .map(|()| allocate_image_buffer())
-            .collect();
-
-        let mut recv = Receiver {
-            spare_buffers: spare_images,
-            state_reporter,
-            expected_image_count: expected_images,
-            udp_port: port,
-        };
-        recv.listen_port(port);
-    }
-
-    fn deliver_image(&mut self, image: ReceiveImage) {
-        // for now, do nothing and just return the buffer to the pool
-        self.spare_buffers.push(image.data);
-        self.state_reporter
-            .send((
-                self.udp_port,
-                AcquisitionLifecycleState::ImageReceived {
-                    image_number: image.frame_number as usize,
-                    dropped_packets: 64 - image.received_packets,
-                },
-            ))
-            .unwrap();
-    }
-
-    fn listen_port(&mut self, port: u16) -> ! {
-        let bind_addr: SocketAddr = format!("0.0.0.0:{port}").parse().unwrap();
-        let socket = start_socket(bind_addr, 512 * 1024 * 1024).unwrap();
-        println!("{port}: Listening to 0.0.0.0");
-
-        // The UDP receive buffer
-        let mut buffer = [0u8; size_of::<SlsDetectorHeader>() + 8192];
-
-        let fd = socket.as_raw_fd();
-        let mut iov = [IoSliceMut::new(&mut buffer)];
-        let mut cmsgspace = nix::cmsg_space!(libc::c_uint);
-
-        loop {
-            let mut stats = AcquisitionStats::default();
-            let acquisition_number = ACQUISITION_NUMBER.load(Ordering::Relaxed);
-            let mut is_first_image = true;
-
-            // Wait forever for the first image in an acquisition
-            socket.set_read_timeout(None).unwrap();
-
-            // Potentially keep two images around; current and (incomplete)
-            // previous image. If the current image is finished, then the
-            // previous will also get flushed, but if a new image comes in
-            // while the current is incomplete it will be demoted to the
-            // previous image.
-            let mut current_image: Option<ReceiveImage> = None;
-            let mut previous_image: Option<ReceiveImage> = None;
-            let mut expected_images = 0usize;
-            // Many images in one acquisition
-            loop {
-                let msg = match recvmsg::<SockaddrStorage>(
-                    fd,
-                    &mut iov,
-                    Some(&mut cmsgspace),
-                    MsgFlags::empty(),
-                ) {
-                    Ok(msg) => msg,
-                    Err(Errno::EAGAIN) => break,
-                    Err(e) => {
-                        panic!("Error: {e}");
-                    }
-                };
-
-                // If the kernel reports that we dropped packets, report it
-                if let Ok(dropped) = msg.get_dropped_packets()
-                    && dropped > 0
-                {
-                    // We can't count these in the "packets lost" counter as
-                    // we don't know how to avoid double-counting. But we
-                    // should definitely notify
-                    println!("{port}: Packet queue overflowed! {dropped} packets dropped!");
-                }
-                // Is this the start of a new acquisition?
-                if is_first_image {
-                    is_first_image = false;
-                    expected_images = self
-                        .expected_image_count
-                        .borrow()
-                        .expect("Tried to read expected images but not ready")
-                        as usize;
-                    // Once we have started an acquisition, we want to expire it when the images stop
-                    socket
-                        .set_read_timeout(Some(Duration::from_millis(500)))
-                        .unwrap();
-                    // Send a state update saying that we started
-                    self.state_reporter
-                        .send((
-                            port,
-                            AcquisitionLifecycleState::Starting {
-                                acquisition_number,
-                                expected_images,
-                            },
-                        ))
-                        .unwrap();
-                }
-
-                // Unwrap the buffer data
-                let buffer = msg.iovs().next().unwrap();
-
-                let header: &SlsDetectorHeader =
-                    bytemuck::from_bytes(&buffer[..size_of::<SlsDetectorHeader>()]);
-
-                // Basic header validation
-                assert!(
-                    header.packet_number < 64,
-                    "Got too many packets per image; are you running in half-module mode?"
-                );
-                assert!(msg.bytes - size_of::<SlsDetectorHeader>() == 8192);
-                assert!(
-                    header.det_type == SlsDetectorType::Jungfrau as u8,
-                    "Unrecognised det_type in header: {} != Jungfrau ({})",
-                    header.det_type,
-                    SlsDetectorType::Jungfrau as u8
-                );
-                assert!(
-                    header.version == 2,
-                    "Unknown sls_detector_header version: {}",
-                    header.version
-                );
-
-                // If new packet is for a new image, handle any previous, incomplete images
-                if let Some(ref curr) = current_image
-                    && header.frame_number != curr.header.frame_number
-                {
-                    if let Some(old_image) = previous_image.take() {
-                        // Oh dear, this isn't going well, we have two
-                        // incomplete previous images. Let's send off the
-                        // oldest even though it is incomplete and count
-                        // the dropped packets.
-                        stats.packets_dropped += 64 - old_image.received_packets;
-                        self.deliver_image(old_image);
-                    }
-                    previous_image = current_image.take()
-                }
-
-                // Get the current WIP image or make a new one
-                let mut this_image = current_image.take().unwrap_or_else(|| {
-                    stats.images_seen += 1;
-                    ReceiveImage {
-                        frame_number: header.frame_number,
-                        header: *header,
-                        received_packets: 0,
-                        data: self
-                            .spare_buffers
-                            .pop()
-                            .expect("Ran out of spare packet buffers"),
-                    }
-                });
-
-                assert!(header.frame_number == this_image.frame_number);
-
-                // Add a packet to this image
-                this_image.received_packets += 1;
-                // Copy the new data into the image data at the right place
-                this_image.data[(header.packet_number as usize * 8192usize)
-                    ..((header.packet_number as usize + 1) * 8192usize)]
-                    .copy_from_slice(&buffer[size_of::<SlsDetectorHeader>()..]);
-
-                // If we've received an entire image, then send it
-                if this_image.received_packets == 64 {
-                    stats.complete_images += 1;
-                    self.deliver_image(this_image);
-                    debug_assert!(current_image.is_none());
-                } else {
-                    // Push it back
-                    current_image = Some(this_image);
-                }
-
-                if stats.complete_images == expected_images {
-                    break;
-                }
-            } // Acquisition loop
-
-            // Handle any incomplete images
-            if let Some(prev) = previous_image.take() {
-                stats.packets_dropped += 64 - prev.received_packets;
-                self.deliver_image(prev);
-            }
-            if let Some(curr) = current_image.take() {
-                stats.packets_dropped += 64 - curr.received_packets;
-                self.deliver_image(curr);
-            }
-            println!(
-                "{port}: End of acquisition, seen {is} images, {ci} complete, {pd} packets dropped, {ooo} out-of-order.",
-                is = stats.images_seen,
-                ci = stats.complete_images,
-                pd = stats.packets_dropped,
-                ooo = stats.out_of_order
-            );
-            self.state_reporter
-                .send((port, AcquisitionLifecycleState::Ended(stats)))
-                .unwrap();
-            continue;
+impl Detector {
+    /// (columns, rows) of half modules
+    fn shape(self) -> (u16, u16) {
+        match self {
+            Detector::Jf1m => (1, 4),
+            Detector::Jf9m => (3, 12),
         }
     }
 }
-fn main() {
+
+/// Restrict the calling thread to these cores
+fn use_cores(cores: impl IntoIterator<Item = usize>) -> Result<()> {
+    let mut set = CpuSet::new();
+    for core in cores {
+        set.set(core)?;
+    }
+    sched_setaffinity(Pid::from_raw(0), &set)?;
+    Ok(())
+}
+
+/// Run a thread's work, reporting an error or a panic
+fn guard(stream: usize, events: &Sender<Event>, work: impl FnOnce() -> Result<()>) {
+    let error = match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(_) => "panicked (see above)".to_string(),
+    };
+    let _ = events.send(Event::Failed { stream, error });
+}
+
+fn main() -> Result<()> {
     let args = Args::parse();
-    println!("Args: {args:?}");
+    tracing_subscriber::fmt()
+        .with_max_level(match args.verbose {
+            0 => LevelFilter::INFO,
+            1 => LevelFilter::DEBUG,
+            2.. => LevelFilter::TRACE,
+        })
+        .with_timer(LocalTime::new(format_description!(
+            "[year]-[month]-[day] [hour]:[minute]:[second].[subsecond digits:3]"
+        )))
+        .with_target(args.verbose != 0)
+        .init();
 
-    let interfaces = get_interface_addreses_with_prefix(192);
-    if interfaces.is_empty() {
-        println!("Error: Could not find any 192. interfaces. Have you set up the network?");
-        std::process::exit(1);
+    check_raw_permission("receiving raw packets")?;
+    if !args.slots.is_multiple_of(64) || args.slots < 512 {
+        bail!("--slots must be a multiple of 64, and at least 512");
     }
-    let num_listeners = interfaces.len() * LISTENERS_PER_PORT;
+    if args.buffers == 0 {
+        bail!("--buffers must be at least 1");
+    }
+    let netdevs = if args.netdevs.is_empty() {
+        interfaces_with_prefix(192)
+    } else {
+        args.netdevs.clone()
+    };
+    if netdevs.is_empty() {
+        bail!("no interface has an address starting 192: choose one with --netdev");
+    }
+    let per_nic = args.streams as usize;
+    let streams = netdevs.len() * per_nic;
+    if streams == 0 {
+        bail!("--streams must be at least 1");
+    }
 
-    // Get a list of cores so that we can set affinity to them
-    let mut core_ids = core_affinity::get_core_ids().unwrap().into_iter().rev();
+    // Receive threads get a core each, and everything else stays off those
+    let allowed = sched_getaffinity(Pid::from_raw(0))?;
+    let is_allowed = |c: usize| c < CpuSet::count() && allowed.is_set(c).unwrap_or(false);
+    let receive_cores = args.first_core..args.first_core + streams;
+    if let Some(core) = receive_cores.clone().find(|c| !is_allowed(*c)) {
+        bail!("{streams} streams need cores {receive_cores:?}, but core {core} is not available");
+    }
+    let other_cores: Vec<_> = (0..CpuSet::count())
+        .filter(|c| is_allowed(*c) && !receive_cores.contains(c))
+        .collect();
+    if other_cores.is_empty() {
+        bail!("no cores left for compressing images");
+    }
+    use_cores(other_cores.iter().copied())?;
 
-    let (state_tx, state_rx) = mpsc::channel::<(u16, AcquisitionLifecycleState)>();
+    // Before anything that takes time, so that the settings have time to arrive
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let client = runtime
+        .block_on(epicars::Client::new())
+        .context("cannot start the EPICS client")?;
+    let settings = SettingsMonitor::start(runtime.handle(), Arc::new(client), &args.pvs);
 
-    // Start the CA receiver
-    // let client = epicars::Client::new().unw
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let client = runtime.block_on(epicars::Client::new()).unwrap();
-    let num_frames = client.watch::<i32>(&args.pvs.name(MetaPv::NumCapture));
-
-    // let client = tokio::task::spawn_blocking({ epicars::Client::new() });
+    let ctx = CudaContext::new(0).context("no CUDA device")?;
+    let runs = Arc::new(Runs::new({
+        let settings = settings.clone();
+        move || settings.freeze()
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let failed_setup = Arc::new(AtomicBool::new(false));
+    // Loading a CUDA module stops every other thread's GPU work, so nobody starts
+    // receiving until everybody is ready
+    let ready = Arc::new(Barrier::new(streams + 1));
+    let (events, incoming) = channel();
+    let mut progress = Vec::new();
     let mut threads = Vec::new();
 
-    for (port, _address) in multizip((
-        args.udp_port..(args.udp_port + num_listeners as u16),
-        interfaces
-            .iter()
-            .flat_map(|x| iter::repeat_n(*x, LISTENERS_PER_PORT)),
-    )) {
-        let core = core_ids.next().unwrap();
-        let stat = state_tx.clone();
-        let num_frames_inner = num_frames.clone();
-        threads.push(thread::spawn(move || {
-            if !core_affinity::set_for_current(core) {
-                println!("{port}: Failed to set affinity to core {}", core.id);
-            } else {
-                println!("{port}: Setting affinity to CPU {}", core.id);
-            }
-            if set_current_thread_priority(thread_priority::ThreadPriority::Max).is_err() {
-                println!(
-                    "{port}: Warning: Could not set thread priority. Are you running as root?"
-                );
-            };
+    for i in 0..streams {
+        let ring = RdmaConfig {
+            netdev: netdevs[i / per_nic].clone(),
+            udp_port: args.udp_port + i as u16,
+            slots: args.slots,
+            mirrored: false,
+            payload_cuda: true,
+            ..Default::default()
+        };
+        let output_config = OutputConfig {
+            port: args.zmq_port + i as u16,
+            queue: args.send_queue,
+            send_timeout: Duration::from_secs_f32(args.send_timeout),
+            detector_shape: args.detector.shape(),
+        };
+        let stream_progress = Arc::new(Progress::default());
+        progress.push(stream_progress.clone());
+        let (to_output, images) = channel();
+        let (give_back, returned) = channel();
 
-            Receiver::start(port, stat, num_frames_inner);
-        }));
+        let output_events = events.clone();
+        threads.push(
+            thread::Builder::new()
+                .name(format!("output_{i}"))
+                .spawn(move || {
+                    guard(i, &output_events, || {
+                        output::run(&output_config, images, give_back, |run, stats| {
+                            let run = run.clone();
+                            let _ = output_events.send(Event::Sent { run, stats });
+                        })
+                    })
+                })?,
+        );
+
+        let core = args.first_core + i;
+        let (ctx, runs, stop, events) = (ctx.clone(), runs.clone(), stop.clone(), events.clone());
+        let (ready, failed_setup) = (ready.clone(), failed_setup.clone());
+        let (buffers, timeout) = (args.buffers, Duration::from_millis(args.end_timeout));
+        threads.push(
+            thread::Builder::new()
+                .name(format!("receive_{i}"))
+                .spawn(move || {
+                    guard(i, &events, || {
+                        // Whatever happens, everybody must reach the barrier
+                        let setup = catch_unwind(|| -> Result<_> {
+                            use_cores([core])?;
+                            let spare = (0..buffers)
+                                .map(|_| HostImage::new(&ctx))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            Ok((StreamGpu::new(&ctx, &ring)?, spare))
+                        });
+                        if !matches!(setup, Ok(Ok(_))) {
+                            failed_setup.store(true, Relaxed);
+                        }
+                        ready.wait();
+                        let (gpu, spare) = match setup {
+                            Ok(result) => result?,
+                            Err(_) => bail!("panicked while starting (see above)"),
+                        };
+                        if failed_setup.load(Relaxed) {
+                            return Ok(()); // some other stream reports it
+                        }
+                        stream::receive(
+                            gpu,
+                            Membership::new(runs, timeout),
+                            spare,
+                            returned,
+                            to_output,
+                            &stream_progress,
+                            &stop,
+                            |run| {
+                                let run = run.clone();
+                                let _ = events.send(Event::Started { run });
+                            },
+                            |run, stats| {
+                                let _ = events.send(Event::Received {
+                                    stream: i,
+                                    run: run.clone(),
+                                    stats,
+                                });
+                            },
+                        )
+                    })
+                })?,
+        );
+    }
+    drop(events);
+    ready.wait();
+    if !failed_setup.load(Relaxed) {
+        info!(
+            "Receiving {streams} streams on {}, UDP ports {}-{}, cores {}-{}. Sending from ports {}-{}",
+            netdevs.join(", "),
+            args.udp_port,
+            args.udp_port as usize + streams - 1,
+            receive_cores.start,
+            receive_cores.end - 1,
+            args.zmq_port,
+            args.zmq_port as usize + streams - 1,
+        );
+        // Not fatal: the IOC may start later
+        let settings = settings.clone();
+        runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            for problem in settings.freeze().problems {
+                warn!("Not ready for a run yet: {problem}");
+            }
+        });
     }
 
-    let mut currently_active = 0usize;
-    let mut high = 0usize;
-    let mut start_time = Instant::now();
-    let mut last_update = Instant::now() - Duration::from_secs(100);
-    let mut num_images_seen = 0usize;
-    let mut total_expected_images = 0usize;
-    let mut acquisition_number = 0usize;
-    let mut packets_dropped = 0usize;
-    loop {
-        match state_rx.recv().unwrap() {
-            (
-                _port,
-                AcquisitionLifecycleState::Starting {
-                    acquisition_number: acq_number,
-                    expected_images,
-                },
-            ) => {
-                if currently_active == 0 {
-                    // The first image of the acquisition
-                    println!(
-                        "Starting acquisition {} with {} expected images",
-                        acquisition_number, expected_images
-                    );
-                    start_time = Instant::now();
-                    num_images_seen = 0;
-                    total_expected_images = expected_images * num_listeners;
-                    acquisition_number = acq_number;
-                    packets_dropped = 0;
-                }
-                currently_active += 1;
-                high = std::cmp::max(currently_active, high);
+    runtime.spawn({
+        let stop = stop.clone();
+        async move {
+            let mut terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("cannot handle SIGTERM");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => (),
+                _ = terminate.recv() => (),
             }
-            (_port, AcquisitionLifecycleState::Ended(_stats)) => {
-                currently_active -= 1;
-                if currently_active == 0 {
-                    let elapsed = Instant::now() - start_time;
-                    println!(
-                        "Acquisition finished in {:.2} s. {high} streams participated. {} packets dropped.",
-                        elapsed.as_secs_f32(),
-                        packets_dropped,
-                    );
-                    high = 0;
-                    ACQUISITION_NUMBER.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            (
-                _,
-                AcquisitionLifecycleState::ImageReceived {
-                    image_number: _,
-                    dropped_packets,
-                },
-            ) => {
-                num_images_seen += 1;
-                if (Instant::now() - last_update).as_millis() > 100 {
-                    last_update = Instant::now();
-                    print!(
-                        " {acquisition_number}: {:5.1} %\r",
-                        100.0f32 * (num_images_seen as f32 / total_expected_images as f32)
-                    );
-                    let _ = io::stdout().flush();
-                }
-                packets_dropped += dropped_packets;
-            }
+            info!("Stopping");
+            stop.store(true, Relaxed);
+            let _ = tokio::signal::ctrl_c().await;
+            std::process::exit(1);
         }
-        // thread::sleep(Duration::from_secs(20));
+    });
+
+    let result = Coordinator::new(settings, progress, &netdevs).run(incoming, &stop);
+    for t in threads {
+        let _ = t.join();
     }
-    // #[allow(clippy::never_loop)]
-    // for thread in threads {
-    //     thread.join().unwrap();
-    // }
-    // thread::spawn(f)
-    // let ip = vec![
-    //     "192.168.201.101",
-    //     "192.168.202.101",
-    //     "192.168.203.101",
-    //     "192.168.204.101",
-    // ];
+    result
 }

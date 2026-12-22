@@ -98,14 +98,15 @@ One stream shown; there are 36, each with its own ring, two threads and ZMQ port
 ```
 morsgul/
   Cargo.toml            existing package, now also the workspace root
-  epicars/              submodule, unchanged apart from a connection status
+  epicars/              submodule
   rxring/               from rxproto-rs; packet tracking, CPU assembler, test patterns
   rxverbs/              from rxproto-rs; NIC ring, GPU assembler, probes, benchmarks
-  morgul-gpu/           new: kernels (.cu to PTX), gain maps, pedestal library
+  morgul-gpu/           bitshuffle and compression; correction and pedestals to come
   src/pvs.rs            every PV name, and the run modes
   src/utils.rs          kept; its SlsDetectorHeader is replaced by rxring's
-  src/live/             new: settings, stream, output, coordinator
-  src/bin/morgul-live.rs     rewritten: arguments and startup only
+  src/live/             settings, run, stream, output, coordinator
+  src/bin/morgul-live.rs     arguments and startup only
+  src/bin/morgul-check.rs    stands in for the writer, and checks the images
   src/bin/morgul-writer.rs   kept, with bug fixes
   src/bin/fauxdin-meta.rs    kept; new PVs added for testing
   src/bin/deluge.rs          rewritten as a port of rxproto's tx_probe
@@ -172,7 +173,8 @@ use that copy. It is dropped when every stream that took part has ended.
   the freeze or soon after it.
 - **Never-read PV:** report an error for that run. Do not panic.
 - **IOC disconnected:** an epicars `Watcher` keeps returning the last value and
-  does not say it is stale. Add a connection status to epicars.
+  does not say it is stale. So every PV is also read every 2 s, and a run that starts
+  with one not read for 8 s uses its last value and logs an error.
 - **Back-to-back runs:** a stream that lost packets only ends on timeout (500 ms in
   `morgul-live` today). A run starting before that would inherit the old settings,
   so the gap must be longer, or the frame counter must restart each run so the
@@ -290,11 +292,27 @@ no harm **provided their slots are zeroed** (see step 2).
    - Not handled: packets still arriving from the last run after `end_acquisition`, and a
      frame counter that restarts without it being called (every packet would be counted as
      late). Step 3 decides when a run has ended, so it must cover both.
-3. **New live binary, raw mode.** Each stream's thread polls, assembles, launches GPU work
-   and releases slots when it finishes; a second thread does LZ4 and ZMQ. Include the
-   settings freeze, GPU bitshuffle, and loss reporting from the RDMA `out_of_buffer`
-   counter (ethtool does not show it). Bad packets are counted, never a panic.
-   *Done when* it runs at 200 Gb/s without loss and CPU use has been measured.
+3. **New live binary, raw mode. Done 2026-12-22.** `morgul-live`, with the code in `src/live/`.
+   Every image is sent on uncorrected, whatever the mode; it logs an error if the mode is
+   not raw. `morgul-check` takes the writer's place and checks every pixel against `deluge`.
+   - 199.6 Gb/s over two ports, 18 streams: 360000 images, none lost, 23 of 72 cores in use:
+     13.6 receiving, 9.7 compressing and sending. `deluge`'s images hardly compress, so
+     real ones will differ. By proportion, all 36 streams at 400 Gb/s need about 20 cores for
+     compressing on top of 36 for receiving. **Not tested:** this host has two ports.
+   - Receive threads should be busy all the time, so 13.6 cores rather than 18 means they
+     are sometimes blocked, probably on a lock in the CUDA driver. Watch this with 36 streams.
+     Creating fewer events (two per image now) is the first thing to try.
+   - Compressed images are byte for byte those of the C bitshuffle library.
+   - Tested on the NIC: lost and swapped packets; five runs 0.1 s apart with the frame
+     counter restarting; single-image runs; `NumCapture` too low (the extra images are kept,
+     with an error); no writer; IOC stopped and restarted.
+   - A run ends for a stream shortly after its last expected image, or when packets stop.
+     The rules, including late packets and counter restarts, are in `src/live/run.rs`.
+   - Not tested: with `morgul-writer`, or with a counter that carries on between runs on the
+     NIC (unit tests only).
+   - `epicars` mixed up PVs that share a connection. Fixed on the branch the submodule now
+     points to, https://github.com/ndevenish/epicars/pull/3. Point it at `refactor_client`
+     once that is merged.
 4. **Correction and pedestals.** Port gain loading, the pedestal library and the pedestal
    run handling above. The kernels are small; most of the work is in
    `../morgul/cuda/calibration.cxx`.
@@ -318,23 +336,12 @@ The writer bugs below can be fixed at any point, but before step 5.
 - Lines 401, 415: `frames_seen` is zeroed before the "Collection complete" message, so
   it always reports 0 frames.
 
-`src/bin/morgul-live.rs` (to be rewritten; listed so they are not carried over):
-
-- 264-290: `previous_image` never receives packets, so one packet swapped across a
-  frame boundary splits two frames into about four.
-- 207-214: the kernel's drop count is cumulative, so after one overflow every later
-  packet prints a message.
-- 246-261: a malformed packet panics the stream's thread, and nothing notices.
-- 169, 243: the header is read from a buffer that is not guaranteed to be aligned.
-- 177: the acquisition number is read before the coordinator increments it.
-
 ## Open questions
 
 - Does `daq_info` show forced gain image by image in pedestal mode? Record the headers of
   one short pedestal run.
 - Does the detector's frame counter restart each run?
-- Is there enough CPU? 36 polling threads use half of the 72 cores. At 400 Gb/s, LZ4 on
-  the other 36 needs about 1.4 GB/s per core.
+- Is there enough CPU for all 36 streams? See the estimate in step 3.
 - Which IOC serves the new PVs (names agreed for now, see "Run settings").
 - Switch MAC learning: static entries, or periodic announcements by the receiver.
   Blocked on switch access; see `../rxproto/PLAN.md`.

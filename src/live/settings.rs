@@ -198,12 +198,6 @@ impl SettingsMonitor {
         self.0.lock().unwrap().freeze(Instant::now())
     }
 
-    /// Has every PV been read?
-    pub fn all_read(&self) -> bool {
-        let mut readings = self.0.lock().unwrap();
-        readings.all().iter().all(|r| r.confirmed.is_some())
-    }
-
     /// PVs that changed just after `start`, and so perhaps too late
     pub fn changed_just_after(&self, start: Instant) -> Vec<String> {
         let mut readings = self.0.lock().unwrap();

@@ -18,17 +18,17 @@
 use std::{
     io,
     net::{Ipv4Addr, UdpSocket},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::{AsRawFd, OwnedFd},
     str::FromStr,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use bytemuck::bytes_of;
 use clap::Parser;
-use morsgul::utils::DelugeTrigger;
+use morsgul::utils::{DelugeTrigger, check_raw_permission, raw_socket};
 use pnet::datalink::{self, MacAddr};
 use rxring::SlsDetectorHeader;
 use rxring::header::{ETH_IP_UDP_BYTES, PACKETS_PER_FRAME, SPLIT_OFFSET, WIRE_PACKET_BYTES};
@@ -119,38 +119,6 @@ impl FromStr for Link {
             mac: mac.parse().map_err(|e| format!("bad MAC '{mac}': {e}"))?,
             ip: ip.parse().map_err(|e| format!("bad IP '{ip}': {e}"))?,
         })
-    }
-}
-
-/// An unbound raw packet socket. Fails with PermissionDenied without
-/// CAP_NET_RAW.
-fn raw_socket() -> io::Result<OwnedFd> {
-    // Protocol 0: we only send, so do not queue received packets
-    // SAFETY: a plain system call, whose result is checked before being owned
-    unsafe {
-        let fd = libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0);
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(OwnedFd::from_raw_fd(fd))
-    }
-}
-
-/// Fail with instructions if we are not allowed to send raw packets
-fn check_permission() -> Result<()> {
-    match raw_socket() {
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            let exe = std::env::current_exe()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| "deluge".to_string());
-            bail!(
-                "sending raw packets needs CAP_NET_RAW, which this process does not have.\n\
-                 Run as root, or grant it (again after every rebuild) with:\n\
-                 \n    sudo setcap cap_net_raw+ep {exe}\n"
-            )
-        }
-        Err(e) => Err(e).context("cannot open a raw packet socket"),
-        Ok(_) => Ok(()),
     }
 }
 
@@ -451,7 +419,7 @@ impl Streams {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    check_permission()?;
+    check_raw_permission("sending raw packets")?;
     ensure!(
         args.exptime.is_finite() && args.exptime >= 0.0,
         "bad --exptime {}",

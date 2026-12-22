@@ -5,7 +5,11 @@ use epicars::ServerEvent;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info};
 
+use std::io;
 use std::net::Ipv4Addr;
+use std::os::fd::{FromRawFd, OwnedFd};
+
+use anyhow::{Context, Result, bail};
 
 use bytemuck::{Pod, Zeroable};
 use pnet::datalink;
@@ -216,17 +220,52 @@ impl TryFrom<u8> for SlsDetectorType {
     }
 }
 
-pub fn get_interface_addreses_with_prefix(prefix: u8) -> Vec<Ipv4Addr> {
-    let mut addresses: Vec<_> = datalink::interfaces()
-        .iter()
-        .flat_map(|x| &x.ips)
-        .flat_map(|x| match x {
-            pnet::ipnetwork::IpNetwork::V4(ip) => Some(ip),
-            _ => None,
+/// Interfaces with an IPv4 address that starts with `prefix`, in order of address
+pub fn interfaces_with_prefix(prefix: u8) -> Vec<String> {
+    let mut found: Vec<(Ipv4Addr, String)> = datalink::interfaces()
+        .into_iter()
+        .filter_map(|x| {
+            let address = x.ips.iter().find_map(|ip| match ip {
+                pnet::ipnetwork::IpNetwork::V4(ip) if ip.ip().octets()[0] == prefix => {
+                    Some(ip.ip())
+                }
+                _ => None,
+            })?;
+            Some((address, x.name))
         })
-        .map(|x| x.ip())
-        .filter(|x| x.octets()[0] == prefix)
         .collect();
-    addresses.sort();
-    addresses
+    found.sort();
+    found.into_iter().map(|(_, name)| name).collect()
+}
+
+/// An unbound raw packet socket. Fails with PermissionDenied without
+/// CAP_NET_RAW.
+pub fn raw_socket() -> io::Result<OwnedFd> {
+    // Protocol 0: do not queue received packets
+    // SAFETY: a plain system call, whose result is checked before being owned
+    unsafe {
+        let fd = libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
+
+/// Fail with instructions if we do not have CAP_NET_RAW. `what` needs it.
+pub fn check_raw_permission(what: &str) -> Result<()> {
+    match raw_socket() {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let exe = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "PROGRAM".to_string());
+            bail!(
+                "{what} needs CAP_NET_RAW, which this process does not have.\n\
+                 Run as root, or grant it (again after every rebuild) with:\n\
+                 \n    sudo setcap cap_net_raw+ep {exe}\n"
+            )
+        }
+        Err(e) => Err(e).context("cannot open a raw packet socket"),
+        Ok(_) => Ok(()),
+    }
 }

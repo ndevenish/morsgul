@@ -1,0 +1,167 @@
+//! Take the place of the writer, and check the images against what `deluge` sent
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use bytemuck::cast_slice;
+use clap::Parser;
+use rxring::header::PAYLOAD_BYTES;
+use rxring::pattern::{check_payload, is_zero_payload};
+use serde::Deserialize;
+
+#[derive(Parser, Clone)]
+struct Args {
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    #[arg(long, default_value_t = 31001)]
+    zmq_port: u16,
+    #[arg(long, default_value_t = 9)]
+    streams: u16,
+    /// As given to `deluge`: frame number of the first image
+    #[arg(long, default_value_t = 1000)]
+    first_frame: u64,
+    /// The sender is using the same pixels for every image
+    #[arg(long)]
+    static_payload: bool,
+    /// Check the pixels of one image in this many
+    #[arg(long, default_value_t = 1)]
+    verify_every: u64,
+    /// Stop when nothing has arrived for this many seconds
+    #[arg(long, default_value_t = 3.0)]
+    idle: f32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Header {
+    acquisition: u32,
+    frame_index: u64,
+    row: u16,
+    column: u16,
+    shape: (u16, u16),
+    detshape: (u16, u16),
+    bitmode: u8,
+}
+
+/// What one stream got in one run
+#[derive(Default)]
+struct Seen {
+    indices: BTreeSet<u64>,
+    repeated: u64,
+    verified: u64,
+    corrupt: u64,
+    packets_missing: u64,
+    bytes: u64,
+}
+
+fn check_stream(args: &Args, stream: u16) -> Result<BTreeMap<u32, Seen>> {
+    let socket = zmq::Context::new().socket(zmq::PULL)?;
+    socket.set_rcvhwm(1000)?;
+    socket.set_rcvtimeo(100)?;
+    socket.connect(&format!("tcp://{}:{}", args.host, args.zmq_port + stream))?;
+    let mut seen = BTreeMap::<u32, Seen>::new();
+    let mut last = None;
+    let mut received = 0u64;
+    let started = Instant::now();
+    loop {
+        let message = match socket.recv_multipart(0) {
+            Ok(m) => m,
+            Err(zmq::Error::EAGAIN) => {
+                let quiet = last.map_or(started.elapsed() / 5, |t: Instant| t.elapsed());
+                if quiet > Duration::from_secs_f32(args.idle) {
+                    return Ok(seen);
+                }
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        last = Some(Instant::now());
+        let [header, chunk] = &message[..] else {
+            bail!("expected 2 parts, got {}", message.len());
+        };
+        let header: Header = serde_json::from_slice(header)?;
+        if (header.shape, header.bitmode) != ((1024, 256), 16) {
+            bail!("unexpected image shape or bit depth");
+        }
+        if header.column * header.detshape.1 + header.row != stream {
+            bail!(
+                "row {} column {} is not stream {stream}",
+                header.row,
+                header.column
+            );
+        }
+        let run = seen.entry(header.acquisition).or_default();
+        run.bytes += chunk.len() as u64;
+        run.repeated += !run.indices.insert(header.frame_index) as u64;
+        received += 1;
+        if !received.is_multiple_of(args.verify_every) {
+            continue;
+        }
+        let image = morgul_gpu::decompress(chunk)?;
+        let sent_as = if args.static_payload {
+            0
+        } else {
+            args.first_frame + header.frame_index
+        };
+        run.verified += 1;
+        let mut good = true;
+        for (p, data) in cast_slice::<u16, u8>(&image)
+            .as_chunks::<PAYLOAD_BYTES>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            if is_zero_payload(data) {
+                run.packets_missing += 1;
+            } else {
+                good &= check_payload(sent_as, p as u32, data).is_none();
+            }
+        }
+        run.corrupt += !good as u64;
+    }
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let threads: Vec<_> = (0..args.streams)
+        .map(|i| {
+            let args = args.clone();
+            std::thread::spawn(move || check_stream(&args, i))
+        })
+        .collect();
+    let mut runs = BTreeMap::<u32, Vec<Seen>>::new();
+    for (i, t) in threads.into_iter().enumerate() {
+        match t.join().expect("a checking thread panicked") {
+            Ok(seen) => {
+                for (run, s) in seen {
+                    runs.entry(run).or_default().push(s);
+                }
+            }
+            Err(e) => bail!("stream {i}: {e}"),
+        }
+    }
+    let mut good = !runs.is_empty();
+    for (run, streams) in &runs {
+        let sum = |f: fn(&Seen) -> u64| streams.iter().map(f).sum::<u64>();
+        let first = streams.iter().filter_map(|s| s.indices.first()).min();
+        let last = streams.iter().filter_map(|s| s.indices.last()).max();
+        println!(
+            "run {run}: {} streams, {} images (index {}-{}), {} repeated, {:.2} GB; checked {}: {} corrupt, {} packets missing",
+            streams.len(),
+            sum(|s| s.indices.len() as u64),
+            first.unwrap_or(&0),
+            last.unwrap_or(&0),
+            sum(|s| s.repeated),
+            sum(|s| s.bytes) as f64 / 1e9,
+            sum(|s| s.verified),
+            sum(|s| s.corrupt),
+            sum(|s| s.packets_missing),
+        );
+        good &= sum(|s| s.corrupt + s.repeated) == 0;
+    }
+    if !good {
+        bail!("no images, or bad images");
+    }
+    Ok(())
+}
