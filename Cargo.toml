@@ -21,13 +21,13 @@ clap = { version = "4.5.47", features = ["derive", "env"] }
 tracing = "0.1.41"
 tracing-subscriber = { version = "=0.3.19", features=["local-time"] }
 epicars = { path = "./epicars" }
+rxring = { path = "./rxring" }
 tokio = { version = "1.47.1", features = ["full"] }
 colored = "3.0.0"
 time = { version = "0.3.43", features = ["formatting", "macros"] }
 zmq = "0.10.0"
 serde = { version = "1.0.223", features = ["derive"] }
 serde_json = "1.0.145"
-strfmt = "0.2.5"
 indicatif = "0.18.0"
 hdf5 = { package = "hdf5-metno", version = "0.10.0" }
 hdf5_sys = { package = "hdf5-metno-sys", version = "0.10.1" }
@@ -42,7 +42,6 @@ bus = "2.4.1"
 nix = { version = "0.30.1", features = ["socket", "uio"] }
 socket2 = { version = "0.6.0", features = ["all"] }
 libc = "0.2.176"
-cuda_std = "0.2.2"
 
 [profile.release]
 debug = 1

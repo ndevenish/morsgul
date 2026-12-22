@@ -1,8 +1,7 @@
 //! Wire format of a Jungfrau UDP packet as sent by the detector.
 //!
-//! Mirrors `rxproto/include/rxproto/sls_header.hpp` and `SlsDetectorHeader` in
-//! morsgul's `src/utils.rs` (the SLS "version 2" detector header). Keep these in
-//! sync.
+//! Mirrors `rxproto/include/rxproto/sls_header.hpp` (the SLS "version 2" detector
+//! header).
 
 use bytemuck::{Pod, Zeroable};
 
@@ -29,19 +28,33 @@ pub const WIRE_PACKET_BYTES: usize = SPLIT_OFFSET + PAYLOAD_BYTES;
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Zeroable, Pod)]
 pub struct SlsDetectorHeader {
+    /// Frame number to which the current packet belongs to
     pub frame_number: u64,
-    /// Exposure time, in 100 ns units
+    /// Measured exposure time of the frame in tenths of microsecond (100ns)
     pub exposure_length: u32,
+    /// Packet number of the frame to which the current data belongs to.
     pub packet_number: u32,
+    /// detSpec1: Bunch identification number received by the detector at the moment of frame acquisition.
     pub bunch_id: u64,
+    /// Time measured at the start of frame exposure since the start of the current measurement. It is expressed in tenths of microsecond.
     pub timestamp: u64,
+    /// module ID picked up from det_id_[detector type].txt on the detector cpu
     pub module_id: u16,
+    /// row position of the module in the detector system. It is calculated by the order of the module in hostname command, as well as the detsize command. The modules are stacked row by row until they reach the y-axis limit set by detsize (if specified). Then, stacking continues in the next column and so on.
     pub row: u16,
+    /// column position of the module in the detector system. It is calculated by the order of the module in hostname command, as well as the detsize command. The modules are stacked row by row until they reach the y-axis limit set by detsize (if specified). Then, stacking continues in the next column and so on.
     pub column: u16,
+    /// Unused for Jungfrau
     pub det_spec_2: u16,
+    /// DAQ info: bits 12-13 say whether the gain was forced. See https://slsdetectorgroup.github.io/devdoc/udpdetspec.html#id10
     pub daq_info: u32,
+    /// Unused for Jungfrau
     pub det_spec_4: u16,
+
+    /// detector type from enum of detectorType in the package.
     pub det_type: u8,
+
+    /// Current version of the detector header
     pub version: u8,
 }
 
