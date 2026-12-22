@@ -340,6 +340,7 @@ no harm **provided their slots are zeroed** (see step 2).
    - A run ends for a stream shortly after its last expected image, or when packets stop.
      The rules, including late packets and counter restarts, are in `src/live/run.rs`.
    - Tested with `morgul-writer` later, including nine silent streams; files checked with h5py.
+     Images that never arrived read as `0x8000`, as in Python morgul's virtual datasets.
    - Not tested: with a counter that carries on between runs on the
      NIC (unit tests only).
    - `epicars` mixed up PVs that share a connection. Fixed on the branch the submodule now

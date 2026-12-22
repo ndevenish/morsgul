@@ -475,6 +475,10 @@ struct HDF5Writer {
 /// The number registered for the bitshuffle filter
 const BITSHUFFLE_FILTER: i32 = 32008;
 
+/// What pixels read as in images that were never written, as in the virtual datasets from
+/// Python morgul. Zeroes would look like an image without any counts.
+const MISSING: u16 = 0x8000;
+
 fn create_hdf5_file(filename: &Path, frames: usize, header: Header) -> Result<hdf5::File> {
     let _ = std::fs::create_dir(filename.parent().unwrap());
     let h5 = hdf5::File::create_excl(filename)?;
@@ -506,6 +510,7 @@ fn create_hdf5_file(filename: &Path, frames: usize, header: Header) -> Result<hd
         .add_filter(BITSHUFFLE_FILTER, &[0, 2])
         .empty::<u16>()
         .shape([frames, header.shape.1 as usize, header.shape.0 as usize])
+        .fill_value(MISSING)
         .create("data")?;
 
     Ok(h5)
