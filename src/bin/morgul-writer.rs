@@ -478,11 +478,12 @@ const BITSHUFFLE_FILTER: i32 = 32008;
 fn create_hdf5_file(filename: &Path, frames: usize, header: Header) -> Result<hdf5::File> {
     let _ = std::fs::create_dir(filename.parent().unwrap());
     let h5 = hdf5::File::create_excl(filename)?;
-    h5.new_dataset::<f32>()
+    // The detector counts in units of 100 ns. Same type and sum as the Python writer, as
+    // the offline tools compare these exactly.
+    h5.new_dataset::<f64>()
         .shape(())
         .create("exptime")?
-        // The detector counts in units of 100 ns
-        .write_scalar(&((header.exposure_length as f64 * 1e-7) as f32))?;
+        .write_scalar(&(header.exposure_length as f64 * 1e-7))?;
     h5.new_dataset::<u8>()
         .shape(())
         .create("row")?
