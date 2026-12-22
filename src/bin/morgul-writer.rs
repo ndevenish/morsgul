@@ -481,7 +481,8 @@ fn create_hdf5_file(filename: &Path, frames: usize, header: Header) -> Result<hd
     h5.new_dataset::<f32>()
         .shape(())
         .create("exptime")?
-        .write_scalar(&(header.exposure_length as f32 * 1e-9))?;
+        // The detector counts in units of 100 ns
+        .write_scalar(&((header.exposure_length as f64 * 1e-7) as f32))?;
     h5.new_dataset::<u8>()
         .shape(())
         .create("row")?

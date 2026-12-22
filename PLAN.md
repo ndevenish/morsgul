@@ -365,8 +365,9 @@ the Python writer; a silent stream hung the others; a file error or an extra ima
 the whole writer. It now refuses to start without the HDF5 bitshuffle plugin. Left:
 
 - The `Ready`, `NumCaptured` and `Subfolder` PVs are served but nothing uses them.
-- `exptime` in the files is `expLength * 1e-9`, as in the Python writer. The header counts in
-  units of 100 ns, so it looks 100 times too small in both. To be confirmed.
+
+`exptime` in the image files was 100 times too small, here and in the Python writer, until
+both were fixed on 2026-12-22. Do not mix pedestals and data from before and after that.
 
 ## Open questions
 
