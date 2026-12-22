@@ -121,7 +121,8 @@ coordinator loop. The socket code, packet loop and image buffers go.
 ### Test sender
 
 `deluge` is a port of `../rxproto/tools/tx_probe.cpp`, which stays in rxproto as the C++
-reference. Everything here is done except pedestal mode, which is part of step 4. Packets are
+reference. `--pedestal F,L` sends a pedestal run and `--signal ADU` images to correct with it;
+`--silent`, `--broken`, `--lose-image` and `--no-gain-flags` make them go wrong. Packets are
 built by `rxring::packet`. Announce the receiving MACs first (see `../rxproto/README.md`).
 
 ```
@@ -255,9 +256,14 @@ information: most pixels in a forced image should report that gain.
   - Otherwise register the streams that pass. One that fails, or sent nothing, keeps its old
     pedestals, marked as outdated. Every later run that uses them logs an error naming the
     module. A module with no pedestals at all is sent on raw, also with an error.
-- **Tell the control system.** `morgul-live` serves status PVs, as well as logging errors:
-  modules that sent nothing in the last run, modules on outdated or missing pedestals, and a
-  one-line status of the last run, with an alarm severity if epicars can send one.
+- **Tell the control system.** `morgul-live` serves status PVs, as well as logging errors.
+  Prefix `BL24I-JUNGFRAU:LIVE:` for now (`--status-prefix`):
+  - `State`: 0 the last run was fine, 1 warnings, 2 errors. `Message`: what was wrong.
+  - `ModulesSilent`: sent nothing in the last run. `PedestalsBad`: pedestals are missing, or
+    older than the last pedestal run.
+  - The epicars server cannot send alarm severities, so alarm on the value of `State`.
+  - If the PVs cannot be served, that is logged and data taking carries on. This happens when
+    an IOC of another user on the same host has the CA port, e.g. with the receiver as root.
 - **Which check counts:** the pixels' own gain bits, as the header bits are not verified on the
   real detector. If the headers do have the bits and disagree, the module fails too. If no
   stream's headers have them, only warn. One dead chip in four does not fail a module.
@@ -270,7 +276,7 @@ information: most pixels in a forced image should report that gain.
 | pedestal | different F or L, or no forced images | error; keep the old pedestals |
 | pedestal | matching pattern with images lost | register, and report the losses |
 | pedestal, `NumCapture` wrong | any | error at the start; write raw, do not register |
-| normal | pedestal pattern | error; mark the run's corrected data as bad |
+| normal | pedestal pattern | error. The messages to the writer do not say so |
 | normal | every image forced the same way | warn: detector is in a fixed-gain mode |
 
 The accumulate kernel skips pixels that are exactly 0, so packets lost from an image do
@@ -334,14 +340,23 @@ no harm **provided their slots are zeroed** (see step 2).
    - `epicars` mixed up PVs that share a connection. Fixed on the branch the submodule now
      points to, https://github.com/ndevenish/epicars/pull/3. Point it at `refactor_client`
      once that is merged.
-4. **Correction and pedestals.** Port gain loading, the pedestal library and the pedestal
+4. **Correction and pedestals. Done 2026-12-22.** Port gain loading, the pedestal library and the pedestal
    run handling above. The kernels are small; most of the work is in
    `../morgul/cuda/calibration.cxx`.
    *Done when* pedestal tests with wrong F, wrong L, a lost first image and a lost forced
    image all behave as in the table.
+   - All of those behave as in the table on the NIC, with 18 streams. So do a silent and a
+     broken module, inconsistent settings, no header flags, and a restart in between.
+   - 199.5 Gb/s on two ports with every image corrected: 360000 images, none lost, and all
+     7200 of those checked are correct.
+   - Pedestals are kept for each exposure time, but the file only holds the last. It has C++
+     morgul's format, but its own name: `/dev/shm/morgul-live-pedestals.h5`.
+   - An image that cannot be corrected is sent raw, with `corrected: false` in its header.
+     C++ drops them.
+   - Not tested: against C++ (step 5). The simulated images use only G0 outside pedestal
+     runs; the other gains are only covered by the kernel tests.
 5. **Compare with C++, then real hardware.** Run the same raw frames through both and
    require identical output. Then one real module, then all 18. Needs the switch fix.
-
 
 ## Known bugs
 
@@ -359,6 +374,7 @@ the whole writer. It now refuses to start without the HDF5 bitshuffle plugin. Le
   one short pedestal run.
 - Does the detector's frame counter restart each run?
 - Is there enough CPU for all 36 streams? See the estimate in step 3.
-- Which IOC serves the new PVs (names agreed for now, see "Run settings").
+- Which IOC serves the new PVs (names agreed for now, see "Run settings"). Is
+  `BL24I-JUNGFRAU:LIVE:` right for the status PVs?
 - Switch MAC learning: static entries, or periodic announcements by the receiver.
   Blocked on switch access; see `../rxproto/PLAN.md`.

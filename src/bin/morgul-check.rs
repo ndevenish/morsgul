@@ -3,9 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use bytemuck::cast_slice;
 use clap::Parser;
+use morgul_gpu::{PIXELS, gains};
+use morsgul::live::calibration::energy_kev;
 use rxring::header::PAYLOAD_BYTES;
 use rxring::pattern::{check_payload, is_zero_payload};
 use serde::Deserialize;
@@ -24,6 +26,14 @@ struct Args {
     /// The sender is using the same pixels for every image
     #[arg(long)]
     static_payload: bool,
+    /// The sender is using --signal with this value, so check corrected images
+    #[arg(long, requires = "gain_maps")]
+    signal: Option<u16>,
+    #[arg(long)]
+    gain_maps: Option<std::path::PathBuf>,
+    /// Angstrom, for --signal
+    #[arg(long, default_value_t = 1.0)]
+    wavelength: f64,
     /// Check the pixels of one image in this many
     #[arg(long, default_value_t = 1)]
     verify_every: u64,
@@ -42,6 +52,7 @@ struct Header {
     shape: (u16, u16),
     detshape: (u16, u16),
     bitmode: u8,
+    corrected: bool,
 }
 
 /// What one stream got in one run
@@ -49,10 +60,29 @@ struct Header {
 struct Seen {
     indices: BTreeSet<u64>,
     repeated: u64,
+    corrected: u64,
     verified: u64,
     corrupt: u64,
     packets_missing: u64,
     bytes: u64,
+}
+
+/// What a corrected image should be: the dark image is the same as in the pedestal
+/// run, so only the signal is left. It is also turned upside down.
+fn expected_photons(args: &Args, stream: u16) -> Result<Option<Vec<u16>>> {
+    let (Some(signal), Some(maps)) = (args.signal, &args.gain_maps) else {
+        return Ok(None);
+    };
+    let (row, column) = (stream as usize % 12, stream as usize / 12);
+    let map = gains::load(maps, gains::JF9M[row / 2][column], row % 2)?;
+    let energy = energy_kev(args.wavelength).context("bad wavelength")? as f32 as f64;
+    let photons = |gain: &f64| (signal as f64 / (gain * energy)) as f32;
+    let rows = map[..PIXELS].as_chunks::<1024>().0.iter().rev();
+    Ok(Some(
+        rows.flatten()
+            .map(|g| photons(g).round_ties_even().max(0.0) as u16)
+            .collect(),
+    ))
 }
 
 fn check_stream(args: &Args, stream: u16) -> Result<BTreeMap<u32, Seen>> {
@@ -60,6 +90,7 @@ fn check_stream(args: &Args, stream: u16) -> Result<BTreeMap<u32, Seen>> {
     socket.set_rcvhwm(1000)?;
     socket.set_rcvtimeo(100)?;
     socket.connect(&format!("tcp://{}:{}", args.host, args.zmq_port + stream))?;
+    let expected = expected_photons(args, stream)?;
     let mut seen = BTreeMap::<u32, Seen>::new();
     let mut last = None;
     let mut received = 0u64;
@@ -94,11 +125,20 @@ fn check_stream(args: &Args, stream: u16) -> Result<BTreeMap<u32, Seen>> {
         let run = seen.entry(header.acquisition).or_default();
         run.bytes += chunk.len() as u64;
         run.repeated += !run.indices.insert(header.frame_index) as u64;
+        run.corrected += header.corrected as u64;
         received += 1;
         if !received.is_multiple_of(args.verify_every) {
             continue;
         }
         let image = morgul_gpu::decompress(chunk)?;
+        if let (true, Some(expected)) = (header.corrected, &expected) {
+            run.verified += 1;
+            run.corrupt += (image != *expected) as u64;
+            continue;
+        }
+        if args.signal.is_some() {
+            continue; // raw, and not one of the patterns
+        }
         let sent_as = if args.static_payload {
             0
         } else {
@@ -147,12 +187,13 @@ fn main() -> Result<()> {
         let first = streams.iter().filter_map(|s| s.indices.first()).min();
         let last = streams.iter().filter_map(|s| s.indices.last()).max();
         println!(
-            "run {run}: {} streams, {} images (index {}-{}), {} repeated, {:.2} GB; checked {}: {} corrupt, {} packets missing",
+            "run {run}: {} streams, {} images (index {}-{}), {} repeated, {} corrected, {:.2} GB; checked {}: {} corrupt, {} packets missing",
             streams.len(),
             sum(|s| s.indices.len() as u64),
             first.unwrap_or(&0),
             last.unwrap_or(&0),
             sum(|s| s.repeated),
+            sum(|s| s.corrected),
             sum(|s| s.bytes) as f64 / 1e9,
             sum(|s| s.verified),
             sum(|s| s.corrupt),

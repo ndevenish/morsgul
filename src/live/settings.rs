@@ -11,7 +11,7 @@ use epicars::dbr::DbrValue;
 use tokio::runtime::Handle;
 use tokio::time::MissedTickBehavior;
 
-use crate::pvs::{MetaPv, MetaPvOptions, RunMode, WAVELENGTH};
+use crate::pvs::{MetaPv, MetaPvOptions, RunMode};
 
 /// Read every PV this often, as a monitor does not tell us that its IOC has gone
 const CHECK_INTERVAL: Duration = Duration::from_secs(2);
@@ -30,6 +30,21 @@ pub struct RunSettings {
     pub pedestal_loops: u32,
     /// Angstrom
     pub wavelength: Option<f64>,
+}
+
+/// Do the settings of a pedestal run make sense?
+pub fn check_pedestal(num_images: u32, frames: u32, loops: u32) -> Result<(), String> {
+    if frames < 2 || loops < 1 {
+        Err(format!(
+            "cannot have {frames} pedestal frames and {loops} loops"
+        ))
+    } else if num_images as u64 != 2 * frames as u64 * loops as u64 {
+        Err(format!(
+            "{frames} pedestal frames and {loops} loops do not make {num_images} images"
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 /// Settings as they were at one moment
@@ -146,6 +161,9 @@ impl Readings {
             self.wavelength.value.clone().and_then(Result::ok)
         };
 
+        if pedestal && let Err(e) = check_pedestal(num_images, pedestal_frames, pedestal_loops) {
+            problems.push(format!("{e}: not making pedestals from this run"));
+        }
         if num_images == 0 {
             problems.push("the number of images is not known".to_string());
         }
@@ -185,7 +203,7 @@ impl SettingsMonitor {
             mode: Reading::new(pvs.name(MetaPv::RunMode)),
             pedestal_frames: Reading::new(pvs.name(MetaPv::PedestalFrames)),
             pedestal_loops: Reading::new(pvs.name(MetaPv::PedestalLoops)),
-            wavelength: Reading::new(WAVELENGTH.to_string()),
+            wavelength: Reading::new(pvs.wavelength_pv.clone()),
         })));
         for i in 0..5 {
             runtime.spawn(monitor.clone().watch(client.clone(), i));

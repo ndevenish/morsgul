@@ -5,4 +5,5 @@ pub mod coordinator;
 pub mod output;
 pub mod run;
 pub mod settings;
+pub mod status;
 pub mod stream;

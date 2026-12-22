@@ -6,8 +6,10 @@ use clap::Args;
 
 /// Prefix of the PVs that describe a run
 pub const DEFAULT_META_PREFIX: &str = "BL24I-JUNGFRAU-META:FD:";
+/// Prefix of the PVs that `morgul-live` serves
+pub const DEFAULT_STATUS_PREFIX: &str = "BL24I-JUNGFRAU:LIVE:";
 /// Wavelength of the beam, in Angstrom
-pub const WAVELENGTH: &str = "BL24I-MO-DCM-01:WAVELENGTH.RBV";
+pub const DEFAULT_WAVELENGTH: &str = "BL24I-MO-DCM-01:WAVELENGTH.RBV";
 /// Prefix of the PVs that `morgul-writer` serves
 pub const DEFAULT_WRITER_PREFIX: &str = "BL24I-JUNGFRAU:FD:";
 
@@ -17,6 +19,9 @@ pub struct MetaPvOptions {
     /// Prefix of the PVs that describe a run
     #[arg(long, env = "MORGUL_META_PREFIX", default_value = DEFAULT_META_PREFIX)]
     pub meta_prefix: String,
+    /// PV with the wavelength of the beam, in Angstrom
+    #[arg(long, env = "MORGUL_WAVELENGTH_PV", default_value = DEFAULT_WAVELENGTH)]
+    pub wavelength_pv: String,
 }
 
 impl MetaPvOptions {
@@ -60,6 +65,25 @@ impl fmt::Display for MetaPv {
     }
 }
 
+/// The PVs that say how the live receiver is doing
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusPv {
+    /// 0: the last run was fine, 1: there were warnings, 2: there were errors
+    State,
+    /// What was wrong, or that nothing was
+    Message,
+    /// Half modules that sent nothing in the last run
+    ModulesSilent,
+    /// Half modules whose pedestals are missing, or older than the last pedestal run
+    PedestalsBad,
+}
+
+impl fmt::Display for StatusPv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
 /// Value of the `RunMode` PV
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -94,6 +118,7 @@ mod tests {
     fn names() {
         let default = MetaPvOptions {
             meta_prefix: DEFAULT_META_PREFIX.into(),
+            wavelength_pv: DEFAULT_WAVELENGTH.into(),
         };
         assert_eq!(
             default.name(MetaPv::RunMode),
@@ -101,6 +126,7 @@ mod tests {
         );
         let test = MetaPvOptions {
             meta_prefix: "TEST:".into(),
+            wavelength_pv: DEFAULT_WAVELENGTH.into(),
         };
         assert_eq!(test.name(MetaPv::PedestalLoops), "TEST:PedestalLoops");
     }

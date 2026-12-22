@@ -19,6 +19,9 @@ struct Options {
     /// Starting value of a numeric PV, e.g. NumCapture=100. Can be repeated.
     #[arg(long, value_name = "PV=VALUE", value_parser = parse_setting)]
     set: Vec<(String, i32)>,
+    /// Value of the PV called Wavelength, in Angstrom
+    #[arg(long, default_value_t = 1.0)]
+    wavelength: f64,
     #[command(flatten)]
     pvs: MetaPvOptions,
 }
@@ -112,6 +115,10 @@ async fn main() {
         )
         .rbv(true)
         .build()
+        .unwrap();
+
+    let _pv_wavelength = provider
+        .add_pv(&format!("{}Wavelength", pvs.meta_prefix), opts.wavelength)
         .unwrap();
 
     let mut server = ServerBuilder::new(provider).start().await.unwrap();

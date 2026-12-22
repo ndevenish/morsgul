@@ -1,8 +1,9 @@
 //! Receive images from the detector, and send them on to be written.
 //!
-//! See PLAN.md. Images are only passed on raw for now: correction is not done yet.
+//! See PLAN.md.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Barrier};
@@ -11,19 +12,22 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
-use morsgul::live::coordinator::{Coordinator, Event};
+use morgul_gpu::gains;
+use morsgul::live::calibration::{Gains, PedestalLibrary};
+use morsgul::live::coordinator::{Coordinator, Event, Layout, Received};
 use morsgul::live::output::{self, HostImage, OutputConfig};
 use morsgul::live::run::{Membership, Runs};
 use morsgul::live::settings::SettingsMonitor;
-use morsgul::live::stream::{self, Progress, StreamGpu};
-use morsgul::pvs::MetaPvOptions;
+use morsgul::live::status::StatusPvs;
+use morsgul::live::stream::{self, Progress, SharedCalibration, StreamGpu};
+use morsgul::pvs::{DEFAULT_STATUS_PREFIX, MetaPvOptions};
 use morsgul::utils::{check_raw_permission, interfaces_with_prefix};
 use nix::sched::{CpuSet, sched_getaffinity, sched_setaffinity};
 use nix::unistd::Pid;
 use rxverbs::RdmaConfig;
 use rxverbs::cuda::cudarc::driver::CudaContext;
 use time::macros::format_description;
-use tracing::{info, level_filters::LevelFilter, warn};
+use tracing::{error, info, level_filters::LevelFilter, warn};
 use tracing_subscriber::fmt::time::LocalTime;
 
 #[derive(Parser, Debug)]
@@ -42,7 +46,6 @@ struct Args {
     /// Port to send the first stream's images from. The others follow it.
     #[arg(long, default_value_t = 31001)]
     zmq_port: u16,
-    /// Only for the messages to the writer
     #[arg(long, value_enum, default_value_t = Detector::Jf9m)]
     detector: Detector,
     /// Core for the first receive thread, which it uses all of. The others follow it.
@@ -65,8 +68,18 @@ struct Args {
     /// times the longest gap between images so far
     #[arg(long, default_value_t = 500)]
     end_timeout: u64,
+    /// Directory of the gain maps
+    #[arg(long, env = "GAIN_MAPS", default_value = "/scratch/nickd/GAINS")]
+    gain_maps: PathBuf,
+    /// Where to keep pedestals for the next time we start. C++ morgul uses
+    /// /dev/shm/pedestals.h5, in the same format.
+    #[arg(long, default_value = "/dev/shm/morgul-live-pedestals.h5")]
+    pedestal_file: PathBuf,
     #[command(flatten)]
     pvs: MetaPvOptions,
+    /// Prefix of the PVs that say how we are doing. Empty to not serve any.
+    #[arg(long, env = "MORGUL_STATUS_PREFIX", default_value = DEFAULT_STATUS_PREFIX)]
+    status_prefix: String,
     /// Show debug output
     #[arg(short, action = clap::ArgAction::Count)]
     verbose: u8,
@@ -79,12 +92,18 @@ enum Detector {
 }
 
 impl Detector {
+    fn layout(self) -> Layout {
+        match self {
+            Detector::Jf1m => gains::JF1M,
+            Detector::Jf9m => gains::JF9M,
+        }
+    }
     /// (columns, rows) of half modules
     fn shape(self) -> (u16, u16) {
-        match self {
-            Detector::Jf1m => (1, 4),
-            Detector::Jf9m => (3, 12),
-        }
+        (
+            self.layout()[0].len() as u16,
+            self.layout().len() as u16 * 2,
+        )
     }
 }
 
@@ -168,6 +187,41 @@ fn main() -> Result<()> {
         .context("cannot start the EPICS client")?;
     let settings = SettingsMonitor::start(runtime.handle(), Arc::new(client), &args.pvs);
 
+    let (status, _status_server) = match args.status_prefix.is_empty() {
+        true => (None, None),
+        false => {
+            // e.g. if another user's IOC on this host has the port. Not worth losing
+            // data for.
+            match runtime.block_on(StatusPvs::serve(&args.status_prefix)) {
+                Ok((pvs, server)) => (Some(pvs), Some(server)),
+                Err(e) => {
+                    error!("Carrying on without status PVs: {e:#}");
+                    (None, None)
+                }
+            }
+        }
+    };
+
+    let layout = args.detector.layout();
+    let (columns, rows) = args.detector.shape();
+    if streams > (columns * rows) as usize {
+        bail!(
+            "{streams} streams is more than the detector's {}",
+            columns * rows
+        );
+    }
+    let calibration = SharedCalibration {
+        gains: Arc::new(Gains::load(&args.gain_maps, layout)),
+        pedestals: Arc::new(PedestalLibrary::new(Some(args.pedestal_file.clone()))),
+        rows: rows as usize,
+    };
+    for (exposure_ns, modules, outdated) in calibration.pedestals.summary() {
+        info!(
+            "Have pedestals for {} ms, {modules} half modules, {outdated} of them outdated",
+            exposure_ns as f64 / 1e6
+        );
+    }
+
     let ctx = CudaContext::new(0).context("no CUDA device")?;
     let runs = Arc::new(Runs::new({
         let settings = settings.clone();
@@ -219,6 +273,7 @@ fn main() -> Result<()> {
         let core = args.first_core + i;
         let (ctx, runs, stop, events) = (ctx.clone(), runs.clone(), stop.clone(), events.clone());
         let (ready, failed_setup) = (ready.clone(), failed_setup.clone());
+        let calibration = calibration.clone();
         let (buffers, timeout) = (args.buffers, Duration::from_millis(args.end_timeout));
         threads.push(
             thread::Builder::new()
@@ -226,13 +281,13 @@ fn main() -> Result<()> {
                 .spawn(move || {
                     guard(i, &events, || {
                         // Whatever happens, everybody must reach the barrier
-                        let setup = catch_unwind(|| -> Result<_> {
+                        let setup = catch_unwind(AssertUnwindSafe(|| -> Result<_> {
                             use_cores([core])?;
                             let spare = (0..buffers)
                                 .map(|_| HostImage::new(&ctx))
                                 .collect::<Result<Vec<_>, _>>()?;
-                            Ok((StreamGpu::new(&ctx, &ring)?, spare))
-                        });
+                            Ok((StreamGpu::new(&ctx, &ring, calibration, i)?, spare))
+                        }));
                         if !matches!(setup, Ok(Ok(_))) {
                             failed_setup.store(true, Relaxed);
                         }
@@ -256,11 +311,14 @@ fn main() -> Result<()> {
                                 let run = run.clone();
                                 let _ = events.send(Event::Started { run });
                             },
-                            |run, stats| {
+                            |run, stats, module| {
                                 let _ = events.send(Event::Received {
-                                    stream: i,
                                     run: run.clone(),
-                                    stats,
+                                    received: Received {
+                                        stream: i,
+                                        stats,
+                                        module,
+                                    },
                                 });
                             },
                         )
@@ -308,7 +366,15 @@ fn main() -> Result<()> {
         }
     });
 
-    let result = Coordinator::new(settings, progress, &netdevs).run(incoming, &stop);
+    let result = Coordinator::new(
+        settings,
+        calibration.pedestals,
+        layout,
+        status,
+        progress,
+        &netdevs,
+    )
+    .run(incoming, &stop);
     for t in threads {
         let _ = t.join();
     }

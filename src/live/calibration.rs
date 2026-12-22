@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
@@ -17,6 +17,16 @@ const ENERGY_WAVELENGTH: f64 = 12.39841984055037;
 
 pub fn energy_kev(wavelength: f64) -> Option<f64> {
     (wavelength > 0.0 && wavelength.is_finite()).then(|| ENERGY_WAVELENGTH / wavelength)
+}
+
+/// What to call a half module in messages, e.g. "M625 half 0"
+pub fn name(layout: &[&[&str]], half_module: usize) -> String {
+    let rows = layout.len() * 2;
+    let (row, column) = (half_module % rows, half_module / rows);
+    match layout[row / 2].get(column) {
+        Some(module) => format!("{module} half {}", row % 2),
+        None => format!("unknown half module {half_module}"),
+    }
 }
 
 /// Pedestals of one half module: a map for each gain mode
@@ -66,6 +76,8 @@ pub struct PedestalLibrary {
     sets: Mutex<BTreeMap<u64, Set>>,
     /// Goes up whenever `sets` changes
     version: AtomicU64,
+    /// A pedestal run has started, and `register` has not been decided on yet
+    pending: AtomicBool,
     /// Where they are kept for the next time we start
     file: Option<PathBuf>,
 }
@@ -84,12 +96,20 @@ impl PedestalLibrary {
         PedestalLibrary {
             sets: Mutex::new(sets),
             version: AtomicU64::new(1),
+            pending: AtomicBool::new(false),
             file,
         }
     }
 
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::Acquire)
+    }
+
+    pub fn set_pending(&self, pending: bool) {
+        self.pending.store(pending, Ordering::Release);
+    }
+    pub fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
     }
 
     pub fn get(&self, exposure_ns: u64, half_module: usize) -> Option<Pedestals> {

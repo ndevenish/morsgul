@@ -26,6 +26,7 @@ fn served_and_writable() {
         .port();
     let pvs = MetaPvOptions {
         meta_prefix: format!("TEST-{}:", std::process::id()),
+        wavelength_pv: String::new(),
     };
     // SAFETY: nothing else is running in this process yet
     unsafe {

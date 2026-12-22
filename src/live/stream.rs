@@ -9,7 +9,10 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use morgul_gpu::Bitshuffle;
+use morgul_gpu::pedestals::{
+    HeaderCheck, Verdict as PedestalVerdict, expected_mode, forced_mode, judge,
+};
+use morgul_gpu::{Bitshuffle, Calibration, Correction, PedestalSums};
 use rxring::header::{FRAME_BYTES, PACKETS_PER_FRAME};
 use rxring::{PacketRing, SlsDetectorHeader};
 use rxverbs::cuda::cudarc::driver::{
@@ -18,13 +21,50 @@ use rxverbs::cuda::cudarc::driver::{
 use rxverbs::cuda::err;
 use rxverbs::{GpuAssembler, GpuFrame, POLL_BATCH, RdmaConfig, RdmaRing};
 
+use super::calibration::{Gains, PedestalLibrary, energy_kev};
 use super::output::{HostImage, Output};
 use super::run::{Membership, Run, Verdict};
+use super::settings::check_pedestal;
+use crate::pvs::RunMode;
 
 /// Progress in the current run, for display
 #[derive(Debug, Default)]
 pub struct Progress {
     pub images: AtomicU64,
+}
+
+/// What became of one stream's images in one run
+#[derive(Debug, Default)]
+pub enum Outcome {
+    /// Sent on uncorrected, as asked
+    #[default]
+    Raw,
+    /// Sent on uncorrected, for this reason
+    NotCorrected(&'static str),
+    /// Sent on uncorrected, as there are none for this exposure time
+    NoPedestals { exposure_ns: u64 },
+    Corrected {
+        /// With pedestals older than those of other modules
+        outdated: bool,
+    },
+    /// Sent on uncorrected, and made into pedestals
+    Pedestals {
+        exposure_ns: u64,
+        verdict: PedestalVerdict,
+        values: Vec<f32>,
+    },
+}
+
+/// Which half module a stream turned out to be, and what became of its images
+#[derive(Debug, Default)]
+pub struct Module {
+    pub half_module: usize,
+    pub outcome: Outcome,
+    /// Other things that should be known
+    pub problems: Vec<String>,
+    /// Images whose headers say they were in each forced gain mode, G0 meaning
+    /// that it was not forced
+    pub header_modes: [u64; 3],
 }
 
 /// How one stream did in one run
@@ -55,11 +95,226 @@ pub struct StreamGpu {
     /// Where images are bitshuffled. One will do, as `stream` runs things in order.
     shuffled: u64,
     _shuffled_memory: CudaSlice<u8>,
+    calibrator: Calibrator,
     assembler: GpuAssembler<RdmaRing>,
 }
 
+/// The calibration that all the streams share
+#[derive(Clone)]
+pub struct SharedCalibration {
+    pub gains: Arc<Gains>,
+    pub pedestals: Arc<PedestalLibrary>,
+    /// Half modules in a column of the detector
+    pub rows: usize,
+}
+
+/// Corrects one stream's images, or makes pedestals from them
+struct Calibrator {
+    shared: SharedCalibration,
+    stream: Arc<CudaStream>,
+    kernels: Correction,
+    /// Where images are corrected
+    corrected: u64,
+    _corrected_memory: CudaSlice<u8>,
+    sums: PedestalSums,
+    /// On the GPU, and which half module they are for
+    gains: Option<(usize, Calibration<f64>)>,
+    /// On the GPU, if we have any for `pedestals_for`
+    pedestals: Option<(Calibration<f32>, bool)>,
+    /// (library version, exposure time in ns, half module)
+    pedestals_for: Option<(u64, u64, usize)>,
+    /// What to do with the images of this run
+    action: Action,
+    headers: HeaderCheck,
+    module: Module,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Action {
+    PassOn,
+    Correct {
+        energy_kev: f32,
+    },
+    Accumulate {
+        frames: u32,
+        loops: u32,
+        exposure_ns: u64,
+    },
+}
+
+impl Calibrator {
+    fn new(
+        stream: &Arc<CudaStream>,
+        shared: SharedCalibration,
+        half_module: usize,
+    ) -> io::Result<Self> {
+        // SAFETY: correcting an image writes all of it, before anything reads it
+        let memory = unsafe { stream.alloc::<u8>(FRAME_BYTES) }.map_err(err)?;
+        let corrected = memory.device_ptr(stream).0;
+        let mut c = Calibrator {
+            stream: stream.clone(),
+            kernels: Correction::new(stream)?,
+            corrected,
+            _corrected_memory: memory,
+            sums: PedestalSums::new(stream)?,
+            gains: None,
+            pedestals: None,
+            pedestals_for: None,
+            action: Action::PassOn,
+            headers: HeaderCheck::default(),
+            module: Module::default(),
+            shared,
+        };
+        c.load_gains(half_module)?;
+        // Most likely the exposure time that will be used next
+        if let Some((exposure_ns, ..)) = c.shared.pedestals.summary().last() {
+            c.load_pedestals(*exposure_ns, half_module)?;
+        }
+        Ok(c)
+    }
+
+    fn load_gains(&mut self, half_module: usize) -> io::Result<()> {
+        if self.gains.as_ref().is_none_or(|(m, _)| *m != half_module) {
+            self.gains = match self.shared.gains.get(half_module) {
+                Some(map) => Some((half_module, Calibration::upload(&self.stream, &map)?)),
+                None => None,
+            };
+        }
+        Ok(())
+    }
+
+    fn load_pedestals(&mut self, exposure_ns: u64, half_module: usize) -> io::Result<()> {
+        let wanted = (self.shared.pedestals.version(), exposure_ns, half_module);
+        if self.pedestals_for != Some(wanted) {
+            self.pedestals = match self.shared.pedestals.get(exposure_ns, half_module) {
+                Some(p) => Some((Calibration::upload(&self.stream, &p.values)?, p.outdated)),
+                None => None,
+            };
+            self.pedestals_for = Some(wanted);
+        }
+        Ok(())
+    }
+
+    /// Between runs, fetch new pedestals if there are any, so that they are ready
+    fn idle(&mut self) -> io::Result<()> {
+        match self.pedestals_for {
+            Some((version, exposure_ns, half_module))
+                if version != self.shared.pedestals.version() =>
+            {
+                self.load_pedestals(exposure_ns, half_module)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn start(&mut self, run: &Run, header: &SlsDetectorHeader) -> io::Result<()> {
+        let half_module = header.column as usize * self.shared.rows + header.row as usize;
+        let exposure_ns = header.exposure_length as u64 * 100;
+        self.module = Module {
+            half_module,
+            ..Default::default()
+        };
+        self.headers = HeaderCheck::default();
+        self.action = Action::PassOn;
+        let s = &run.settings;
+        match s.mode {
+            RunMode::Raw => (),
+            RunMode::Pedestal => {
+                // Otherwise the reason is in the run's own list of problems
+                if check_pedestal(s.num_images, s.pedestal_frames, s.pedestal_loops).is_ok() {
+                    self.shared.pedestals.set_pending(true);
+                    self.sums.clear()?;
+                    // So that the new ones are fetched as soon as they are ready
+                    self.pedestals_for = Some((0, exposure_ns, half_module));
+                    self.pedestals = None;
+                    self.action = Action::Accumulate {
+                        frames: s.pedestal_frames,
+                        loops: s.pedestal_loops,
+                        exposure_ns,
+                    };
+                }
+            }
+            RunMode::Normal => {
+                if self.shared.pedestals.is_pending() {
+                    let p = "started before the last pedestal run had been dealt with";
+                    self.module.problems.push(p.to_string());
+                }
+                self.load_gains(half_module)?;
+                self.load_pedestals(exposure_ns, half_module)?;
+                let energy = s.wavelength.and_then(energy_kev);
+                self.module.outcome = match (energy, &self.gains, &self.pedestals) {
+                    (None, ..) => Outcome::NotCorrected("no wavelength"),
+                    (_, None, _) => Outcome::NotCorrected("no gain map"),
+                    (.., None) => Outcome::NoPedestals { exposure_ns },
+                    (Some(energy), Some(_), Some((_, outdated))) => {
+                        self.action = Action::Correct {
+                            energy_kev: energy as f32,
+                        };
+                        Outcome::Corrected {
+                            outdated: *outdated,
+                        }
+                    }
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Launch what this run needs done to an image. Returns the image to send on, and
+    /// whether it is corrected.
+    fn image(&mut self, f: &GpuFrame<'_>, index: u64) -> io::Result<(u64, bool)> {
+        if let Some(mode) = forced_mode(f.header.daq_info) {
+            self.module.header_modes[mode as usize] += 1;
+        }
+        match self.action {
+            Action::PassOn => Ok((f.data, false)),
+            Action::Accumulate { frames, loops, .. } => {
+                self.headers.image(index, f.header.daq_info, frames, loops);
+                let mode = expected_mode(index, frames, loops);
+                // SAFETY: `f.data` is a whole image, valid until the stream gets here
+                unsafe { self.kernels.accumulate(f.data, &mut self.sums, mode) }?;
+                Ok((f.data, false))
+            }
+            Action::Correct { energy_kev } => {
+                let (Some((_, gains)), Some((pedestals, _))) = (&self.gains, &self.pedestals)
+                else {
+                    unreachable!("checked at the start of the run");
+                };
+                // SAFETY: as above, and nothing else uses `corrected`. The maps are only
+                // replaced between runs, and are freed in order with the stream's work.
+                unsafe {
+                    self.kernels
+                        .correct(gains, pedestals, f.data, self.corrected, energy_kev)
+                }?;
+                Ok((self.corrected, true))
+            }
+        }
+    }
+
+    /// Waits for the GPU
+    fn end(&mut self) -> io::Result<Module> {
+        let mut module = std::mem::take(&mut self.module);
+        if let Action::Accumulate { exposure_ns, .. } = self.action {
+            let (values, n) = self.kernels.finalize(&self.sums)?;
+            module.outcome = Outcome::Pedestals {
+                exposure_ns,
+                verdict: judge(&self.headers, &n),
+                values,
+            };
+        }
+        self.action = Action::PassOn;
+        Ok(module)
+    }
+}
+
 impl StreamGpu {
-    pub fn new(ctx: &Arc<CudaContext>, ring: &RdmaConfig) -> Result<Self> {
+    /// `half_module` is which one we expect to receive
+    pub fn new(
+        ctx: &Arc<CudaContext>,
+        ring: &RdmaConfig,
+        calibration: SharedCalibration,
+        half_module: usize,
+    ) -> Result<Self> {
         let stream = ctx.new_stream().map_err(err)?;
         let ring = RdmaRing::new(ring)
             .with_context(|| format!("cannot receive on {}:{}", ring.netdev, ring.udp_port))?;
@@ -70,6 +325,7 @@ impl StreamGpu {
             bitshuffle: Bitshuffle::new(&stream)?,
             shuffled,
             _shuffled_memory: memory,
+            calibrator: Calibrator::new(&stream, calibration, half_module)?,
             assembler: GpuAssembler::new(ring, stream.clone())?,
             stream,
         })
@@ -82,11 +338,13 @@ struct Pending {
     run: Arc<Run>,
     index: u64,
     header: SlsDetectorHeader,
+    corrected: bool,
     image: HostImage,
 }
 
 /// The half of a stream that deals with whole images
 struct Images<'a> {
+    calibrator: Calibrator,
     bitshuffle: Bitshuffle,
     shuffled: u64,
     spare: Vec<HostImage>,
@@ -103,7 +361,7 @@ struct Images<'a> {
 impl Images<'_> {
     /// Launch the GPU work on an image
     fn process(&mut self, f: &GpuFrame<'_>) -> io::Result<()> {
-        let run = self.run.as_ref().expect("images only arrive during a run");
+        let run = self.run.clone().expect("images only arrive during a run");
         let Some(index) = run.index(f.header.frame_number) else {
             return Ok(()); // from before the first image, so was counted as late
         };
@@ -116,6 +374,9 @@ impl Images<'_> {
         self.progress.images.store(self.stats.images, Relaxed);
         self.complete |= missing == 0 && index + 1 == expected;
 
+        // Even if we have to drop the image, it should count towards the pedestals
+        let (data, corrected) = self.calibrator.image(f, index)?;
+
         self.spare.extend(self.returned.try_iter());
         self.stats.fewest_spare = self.stats.fewest_spare.min(self.spare.len());
         let Some(mut image) = self.spare.pop() else {
@@ -123,9 +384,9 @@ impl Images<'_> {
             return Ok(());
         };
         // SAFETY: both are FRAME_BYTES, and stay valid until the stream gets there:
-        // `f.data` by the assembler's rules, `shuffled` as nothing else uses it
+        // `data` by the assembler's rules or ours, `shuffled` as nothing else uses it
         unsafe {
-            self.bitshuffle.launch(f.stream, f.data, self.shuffled)?;
+            self.bitshuffle.launch(f.stream, data, self.shuffled)?;
         }
         // SAFETY: `image` is kept in `pending` until the copy has finished
         unsafe {
@@ -134,9 +395,10 @@ impl Images<'_> {
         .map_err(err)?;
         self.pending.push_back(Pending {
             done: f.stream.record_event(None).map_err(err)?,
-            run: run.clone(),
+            run,
             index,
             header: *f.header,
+            corrected,
             image,
         });
         Ok(())
@@ -153,6 +415,7 @@ impl Images<'_> {
                 run: p.run,
                 index: p.index,
                 header: p.header,
+                corrected: p.corrected,
                 image: p.image,
             });
             sent.map_err(|_| io::Error::other("the output thread has stopped"))?;
@@ -172,17 +435,19 @@ pub fn receive(
     progress: &Progress,
     stop: &AtomicBool,
     started: impl Fn(&Arc<Run>),
-    ended: impl Fn(&Arc<Run>, StreamStats),
+    ended: impl Fn(&Arc<Run>, StreamStats, Module),
 ) -> Result<()> {
     let StreamGpu {
         stream,
         bitshuffle,
         shuffled,
         _shuffled_memory,
+        calibrator,
         mut assembler,
     } = gpu;
     let buffers = spare.len();
     let images = RefCell::new(Images {
+        calibrator,
         bitshuffle,
         shuffled,
         spare,
@@ -224,6 +489,7 @@ pub fn receive(
                         let run = membership.join(frame, now);
                         exposure = Duration::from_nanos(header.exposure_length as u64 * 100);
                         let mut images = images.borrow_mut();
+                        images.calibrator.start(&run, &header)?;
                         images.run = Some(run.clone());
                         images.complete = false;
                         images.stats = StreamStats {
@@ -238,6 +504,9 @@ pub fn receive(
             }
             assembler.process(&mut sink)?;
             images.borrow_mut().collect()?;
+            if n == 0 && membership.run().is_none() {
+                images.borrow_mut().calibrator.idle()?;
+            }
             if membership.timed_out(now, exposure, images.borrow().complete) {
                 end_run(
                     &mut assembler,
@@ -269,7 +538,7 @@ fn end_run(
     membership: &mut Membership,
     images: &RefCell<Images<'_>>,
     before: &mut rxring::AssemblerStats,
-    ended: &impl Fn(&Arc<Run>, StreamStats),
+    ended: &impl Fn(&Arc<Run>, StreamStats, Module),
 ) -> io::Result<()> {
     if membership.run().is_none() {
         return Ok(());
@@ -280,6 +549,7 @@ fn end_run(
     images.collect()?;
     debug_assert!(images.pending.is_empty());
     images.complete = false;
+    let module = images.calibrator.end()?;
 
     let run = images.run.take().expect("in a run");
     let now = *assembler.stats();
@@ -295,6 +565,6 @@ fn end_run(
         .send(Output::EndRun(run.clone()))
         .map_err(|_| io::Error::other("the output thread has stopped"))?;
     membership.leave(Instant::now());
-    ended(&run, stats);
+    ended(&run, stats, module);
     Ok(())
 }

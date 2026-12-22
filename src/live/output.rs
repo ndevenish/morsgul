@@ -62,6 +62,7 @@ pub enum Output {
         /// Index in the run
         index: u64,
         header: SlsDetectorHeader,
+        corrected: bool,
         /// Already bitshuffled
         image: HostImage,
     },
@@ -87,6 +88,8 @@ struct ImageHeader {
     acquisition: u32,
     bitmode: u8,
     column: u16,
+    /// Not in the C++ version, which drops images that it should correct but cannot
+    corrected: bool,
     detshape: (u16, u16),
     exp_length: u32,
     frame_index: u64,
@@ -128,13 +131,14 @@ pub fn run(
     // Turned off for the rest of the run if sending fails
     let mut sending = true;
     for message in images {
-        let (run, index, header, image) = match message {
+        let (run, index, header, corrected, image) = match message {
             Output::Image {
                 run,
                 index,
                 header,
+                corrected,
                 image,
-            } => (run, index, header, image),
+            } => (run, index, header, corrected, image),
             Output::EndRun(run) => {
                 done(&run, std::mem::take(&mut stats));
                 sending = true;
@@ -156,6 +160,7 @@ pub fn run(
             acquisition: run.id,
             bitmode: 16,
             column: header.column,
+            corrected,
             detshape: cfg.detector_shape,
             exp_length: header.exposure_length,
             frame_index: index,
