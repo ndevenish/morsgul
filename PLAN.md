@@ -419,6 +419,9 @@ no harm **provided their slots are zeroed** (see step 2).
      interface, UDP port 30017), and the NIC did not see its packets either.
      The switch had turned that link off, for going up and down too often (link flap
      protection). With it on again: all 36 streams, 3600 images, no errors.
+   - **1 kHz from the 9M, 2026-12-22.** 10 s, chips off, raw mode: 360000 images from 36
+     streams, none incomplete or dropped, fullest ring 1.6%, at most 9 of 1024 image buffers in
+     use. Compressing took 0.3 ms for each raw image (about 11 cores), and made 7 GB/s.
    - The detector numbers its modules along each row. We had assumed down each column, but
      only in checks and in the test sender. The receiver now takes the position of each stream
      from the headers, and reports an error if it changes or two streams have the same one.
