@@ -1,6 +1,6 @@
 //! Follows every stream through each run, and reports how it went
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -99,6 +99,10 @@ pub struct Coordinator {
     status: Option<StatusPvs>,
     progress: Vec<Arc<Progress>>,
     nics: Vec<DropCounter>,
+    /// UDP port of the first stream
+    udp_port: u16,
+    /// Which half module each stream is, once it has said so
+    positions: Vec<Option<usize>>,
     /// By run id
     records: BTreeMap<u32, Record>,
     last_progress: Instant,
@@ -113,8 +117,11 @@ impl Coordinator {
         status: Option<StatusPvs>,
         progress: Vec<Arc<Progress>>,
         netdevs: &[String],
+        udp_port: u16,
     ) -> Self {
         Coordinator {
+            udp_port,
+            positions: vec![None; progress.len()],
             settings,
             pedestals,
             layout,
@@ -231,6 +238,7 @@ impl Coordinator {
             ..Default::default()
         };
         status.errors.extend(run.problems.iter().cloned());
+        self.learn_positions(&received, &mut status);
         self.report_losses(&run, &received, &sent, &mut status);
         self.report_calibration(&run, &received, &mut status);
         if run.settings.mode == RunMode::Pedestal {
@@ -248,6 +256,56 @@ impl Coordinator {
         if let Some(pvs) = &self.status {
             pvs.publish(run.id, &status);
         }
+    }
+
+    /// Remember where each stream is from, as the headers say, and check that it makes sense
+    fn learn_positions(&mut self, received: &[Received], status: &mut Status) {
+        let mut ports = BTreeMap::<usize, Vec<String>>::new();
+        for r in received {
+            let (now, port) = (r.module.half_module, self.port(r.stream));
+            ports.entry(now).or_default().push(port.clone());
+            if let Some(before) = self.positions[r.stream].replace(now)
+                && before != now
+            {
+                let (before, now) = (self.name(before), self.name(now));
+                status
+                    .errors
+                    .push(format!("{port} was {before}, but is now {now}"));
+            }
+            if r.module.moved_images > 0 {
+                let (n, name) = (r.module.moved_images, self.name(now));
+                status.errors.push(format!(
+                    "{port} started as {name}, but then {n} images were from somewhere else"
+                ));
+            }
+        }
+        for (half_module, ports) in ports {
+            if ports.len() > 1 {
+                let (name, ports) = (self.name(half_module), ports.join(" and "));
+                status.errors.push(format!("{ports} are both {name}"));
+            }
+        }
+    }
+
+    /// Names of the half modules that these streams would have been
+    fn silent_names(&self, silent: &[usize]) -> Vec<String> {
+        let total = self.layout.len() * 2 * self.layout[0].len();
+        // If there is a stream for every half module, an unknown one is what is left over
+        let mut left = (0..total).filter(|m| !self.positions.contains(&Some(*m)));
+        let unknown = self.positions.iter().filter(|p| p.is_none()).count();
+        let can_tell = left.clone().count() == unknown;
+        silent
+            .iter()
+            .map(|&stream| match self.positions[stream] {
+                Some(m) => self.name(m),
+                None if can_tell => left.next().map_or(self.port(stream), |m| self.name(m)),
+                None => self.port(stream),
+            })
+            .collect()
+    }
+
+    fn port(&self, stream: usize) -> String {
+        format!("UDP port {}", self.udp_port as usize + stream)
     }
 
     fn name(&self, half_module: usize) -> String {
@@ -279,12 +337,6 @@ impl Coordinator {
                 let name = self.name(r.module.half_module);
                 short.entry(missing).or_default().push(name);
             }
-            if r.module.half_module != r.stream {
-                let (got, want) = (self.name(r.module.half_module), self.name(r.stream));
-                status
-                    .errors
-                    .push(format!("got {got} where {want} was expected"));
-            }
         }
         for (missing, modules) in short {
             let which = self.which(&modules);
@@ -292,13 +344,17 @@ impl Coordinator {
                 .errors
                 .push(format!("{missing} whole images missing from {which}"));
         }
-        status.modules_silent = (0..self.progress.len())
+        let silent: Vec<_> = (0..self.progress.len())
             .filter(|i| received.iter().all(|r| r.stream != *i))
-            .map(|i| self.name(i))
             .collect();
-        if !status.modules_silent.is_empty() {
+        status.modules_silent = self.silent_names(&silent);
+        if !silent.is_empty() {
             let names = status.modules_silent.join(", ");
-            status.errors.push(format!("nothing received from {names}"));
+            let ports: Vec<_> = silent.iter().map(|i| self.port(*i)).collect();
+            let ports = ports.join(", ");
+            status
+                .errors
+                .push(format!("nothing received from {names} ({ports})"));
         }
         if let Some(extra @ 1..) = received.iter().map(|r| r.stats.extra_images).max() {
             status
@@ -411,7 +467,9 @@ impl Coordinator {
         let mut failed = Vec::new();
         let mut warnings = BTreeMap::<String, Vec<String>>::new();
         let (mut with_flags, mut without_flags) = (0, 0);
+        let mut seen = BTreeSet::new();
         for r in received {
+            seen.insert(r.module.half_module);
             let name = self.name(r.module.half_module);
             let Outcome::Pedestals {
                 exposure_ns,
@@ -472,8 +530,9 @@ impl Coordinator {
                     new.len(),
                     exposure_ns as f64 / 1e6
                 );
-                let bad = (0..streams).filter(|m| !new.contains_key(m));
-                status.pedestals_bad = Some(bad.map(|m| self.name(m)).collect());
+                let bad = seen.iter().filter(|m| !new.contains_key(m));
+                let bad = bad.map(|m| self.name(*m));
+                status.pedestals_bad = Some(bad.chain(status.modules_silent.clone()).collect());
                 if let Err(e) = self.pedestals.register(exposure_ns, new) {
                     status.errors.push(format!("{e:#}"));
                 }

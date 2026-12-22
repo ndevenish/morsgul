@@ -15,7 +15,7 @@ int main(int argc, char **argv) {
     const uint16_t zmq_port = std::stoi(argv[2]);
     const uint32_t exp_length = std::stoul(argv[3]);
     const std::string wavelength = argv[4];
-    constexpr int MODULES = 36, ROWS = 12;
+    constexpr int MODULES = 36, COLUMNS = 3;
 
     auto gains = GainData(argv[1], JF9M);
     gains.upload();
@@ -46,8 +46,9 @@ int main(int argc, char **argv) {
         for (size_t i = 0; file.read(reinterpret_cast<char *>(image.data()), HM_PIXELS * 2); ++i) {
             for (int m = 0; m < MODULES; ++m) {
                 SLSHeader h{};
-                h.column = m / ROWS;
-                h.row = m % ROWS;
+                // Modules are numbered along each row, with two streams each
+                h.column = m / 2 % COLUMNS;
+                h.row = m / 2 / COLUMNS * 2 + m % 2;
                 h.expLength = exp_length;
                 h.frameIndex = i;
                 h.detectorFrameNumber = 1000 + i;

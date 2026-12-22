@@ -62,6 +62,8 @@ pub struct Module {
     pub outcome: Outcome,
     /// Other things that should be known
     pub problems: Vec<String>,
+    /// Images that said they were from some other half module than the first one did
+    pub moved_images: u64,
     /// Images whose headers say they were in each forced gain mode, G0 meaning
     /// that it was not forced
     pub header_modes: [u64; 3],
@@ -272,8 +274,13 @@ impl Calibrator {
         }
     }
 
+    /// Where the detector says an image is from
+    fn half_module(&self, header: &SlsDetectorHeader) -> usize {
+        header.column as usize * self.shared.rows + header.row as usize
+    }
+
     fn start(&mut self, run: &Run, header: &SlsDetectorHeader) -> io::Result<()> {
-        let half_module = header.column as usize * self.shared.rows + header.row as usize;
+        let half_module = self.half_module(header);
         let exposure_ns = header.exposure_length as u64 * 100;
         self.module = Module {
             half_module,
@@ -331,6 +338,11 @@ impl Calibrator {
         if let Some(mode) = forced_mode(f.header.daq_info) {
             self.module.header_modes[mode as usize] += 1;
         }
+        if self.half_module(f.header) != self.module.half_module {
+            // The calibration we have is for somewhere else
+            self.module.moved_images += 1;
+            return Ok((f.data, false));
+        }
         match self.action {
             Action::PassOn => Ok((f.data, false)),
             Action::Accumulate { frames, loops, .. } => {
@@ -361,9 +373,13 @@ impl Calibrator {
         let mut module = std::mem::take(&mut self.module);
         if let Action::Accumulate { exposure_ns, .. } = self.action {
             let (values, n) = self.kernels.finalize(&self.sums)?;
+            let mut verdict = judge(&self.headers, &n);
+            if module.moved_images > 0 {
+                verdict.failure = Some("its position changed".to_string());
+            }
             module.outcome = Outcome::Pedestals {
                 exposure_ns,
-                verdict: judge(&self.headers, &n),
+                verdict,
                 values,
             };
         }
@@ -373,7 +389,8 @@ impl Calibrator {
 }
 
 impl StreamGpu {
-    /// `half_module` is which one we expect to receive
+    /// `half_module` is which one we will probably receive. Its calibration is loaded in
+    /// advance, but the headers decide.
     pub fn new(
         ctx: &Arc<CudaContext>,
         ring: &RdmaConfig,

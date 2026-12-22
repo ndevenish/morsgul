@@ -28,6 +28,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use bytemuck::bytes_of;
 use clap::Parser;
+use morgul_gpu::gains;
 use morgul_gpu::pedestals::expected_mode;
 use morsgul::utils::{DelugeTrigger, check_raw_permission, raw_socket_on};
 use pnet::datalink::{self, MacAddr};
@@ -40,8 +41,6 @@ use rxring::packet::Route;
 use rxring::pattern::{dark_value, make_header};
 use rxring::scenario::{Fault, ScenarioConfig, generate};
 
-/// Half-module rows in the 9M: a column is 6 modules, each of two halves
-const HALF_MODULE_ROWS: usize = 12;
 /// Source UDP port, as used by tx_probe
 const SOURCE_PORT: u16 = 40001;
 /// Packets per sendmmsg call
@@ -122,6 +121,10 @@ struct Args {
     /// Do not send this stream at all. Can be repeated.
     #[arg(long, value_name = "STREAM")]
     silent: Vec<usize>,
+
+    /// Make a stream say that it is in another's position. Can be repeated.
+    #[arg(long = "pose", value_name = "STREAM,AS", value_parser = parse_pose)]
+    poses: Vec<(usize, usize)>,
 
     /// Pedestal runs: this stream stays in G0, as if broken. Can be repeated.
     #[arg(long, value_name = "STREAM", requires = "pedestal")]
@@ -275,12 +278,20 @@ fn wait_until(due: Instant) {
     }
 }
 
+fn parse_pose(s: &str) -> Result<(usize, usize), String> {
+    let (stream, pose) = s.split_once(',').ok_or("expected STREAM,AS")?;
+    let number = |s: &str| s.parse().map_err(|e| format!("bad stream '{s}': {e}"));
+    Ok((number(stream)?, number(pose)?))
+}
+
 /// One stream: a half module, sending to one UDP port
 struct Stream {
     sender: RawSender,
     route: Route,
-    /// Position in the detector, from 0. Sets the module, row and column.
+    /// Number, from 0
     index: usize,
+    /// (row, column) to say it is from
+    position: (usize, usize),
     next_frame: u64,
     scenario: Option<ScenarioConfig>,
     simulation: Option<Simulation>,
@@ -291,8 +302,9 @@ impl Stream {
     fn header(&self, frame: u64, packet: u32, exptime: f32) -> SlsDetectorHeader {
         let mut header = make_header(frame, packet);
         header.module_id = (self.index / 2) as u16;
-        header.row = (self.index % HALF_MODULE_ROWS) as u16;
-        header.column = (self.index / HALF_MODULE_ROWS) as u16;
+        let (row, column) = self.position;
+        header.row = row as u16;
+        header.column = column as u16;
         if exptime > 0.0 {
             header.exposure_length = (exptime * 1e7) as u32; // 100 ns units
         }
@@ -474,7 +486,12 @@ impl Streams {
             let src_mac = interface
                 .mac
                 .with_context(|| format!("{} has no MAC address", link.interface))?;
+            let pose = args.poses.iter().find(|(stream, _)| *stream == index);
             let mut stream = Stream {
+                position: gains::position_of_stream(
+                    gains::JF9M,
+                    pose.map_or(index, |(_, pose)| *pose),
+                ),
                 sender: RawSender::new(interface.index)
                     .with_context(|| format!("cannot send on {}", link.interface))?,
                 route: Route {

@@ -138,7 +138,8 @@ rx-probe --netdev ens3f0np0 --port 40000 --streams 9 --first-core 8 --static-pay
   100 Gb/s port with 9 streams.
 - **Loss and reordering mode:** use `rxring::scenario`, already identical to the C++ one, so
   hardware results can be compared with the software model.
-- **Valid headers and data:** use `rxring::pattern`; set row and column per stream.
+- **Valid headers and data:** use `rxring::pattern`; set row and column per stream, in
+  the detector's order (`gains::position_of_stream`): modules along each row, two streams each.
 - **Pedestal mode (new):** F and L, with matching `daq_info` bits and pixel gain bits, and
   options to lose the first image or a forced image. This tests our handling, not whether
   the real detector sets those bits.
@@ -413,6 +414,13 @@ no harm **provided their slots are zeroed** (see step 2).
    - Not compared: anything before the image is assembled (slsReceiver), incomplete images,
      and frames from the real detector.
 
+   - **First packets from the 9M, 2026-12-22.** 100 frames at 500 Hz, chips off: 35 of 36
+     streams, every image complete. Nothing came from M625 half 1 (module 8, second
+     interface, UDP port 30017), and the NIC did not see its packets either.
+   - The detector numbers its modules along each row. We had assumed down each column, but
+     only in checks and in the test sender. The receiver now takes the position of each stream
+     from the headers, and reports an error if it changes or two streams have the same one.
+
 ## Known bugs
 
 `src/bin/morgul-writer.rs`. Fixed 2026-12-22: module numbers and image shape did not match
@@ -428,7 +436,8 @@ both were fixed on 2026-12-22. Do not mix pedestals and data from before and aft
 
 - Does `daq_info` show forced gain image by image in pedestal mode? Record the headers of
   one short pedestal run.
-- Does the detector's frame counter restart each run?
+- Does the detector's frame counter restart each run? Probably not: after a run of 100 its
+  next frame number went from 1 to 101. Check the start of a second run.
 - Which IOC serves the new PVs (names agreed for now, see "Run settings"). Is
   `BL24I-JUNGFRAU:LIVE:` right for the status PVs?
 - Static MAC entries on the switch, which is blocked on access to it (`../rxproto/PLAN.md`).

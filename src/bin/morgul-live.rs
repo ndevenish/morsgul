@@ -285,6 +285,8 @@ fn main() -> Result<()> {
         let (ctx, runs, stop, events) = (ctx.clone(), runs.clone(), stop.clone(), events.clone());
         let (ready, failed_setup) = (ready.clone(), failed_setup.clone());
         let calibration = calibration.clone();
+        let (row, column) = gains::position_of_stream(layout, i);
+        let probably = column * calibration.rows + row;
         let (buffers, timeout) = (args.buffers, Duration::from_millis(args.end_timeout));
         threads.push(
             thread::Builder::new()
@@ -299,7 +301,7 @@ fn main() -> Result<()> {
                             let spare = (0..buffers)
                                 .map(|_| HostImage::new(&ctx))
                                 .collect::<Result<Vec<_>, _>>()?;
-                            Ok((StreamGpu::new(&ctx, &ring, calibration, i)?, spare))
+                            Ok((StreamGpu::new(&ctx, &ring, calibration, probably)?, spare))
                         }));
                         if !matches!(setup, Ok(Ok(_))) {
                             failed_setup.store(true, Relaxed);
@@ -384,6 +386,7 @@ fn main() -> Result<()> {
         status,
         progress,
         &netdevs,
+        args.udp_port,
     )
     .run(incoming, &stop);
     for t in threads {

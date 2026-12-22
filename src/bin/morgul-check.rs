@@ -54,7 +54,6 @@ struct Header {
     row: u16,
     column: u16,
     shape: (u16, u16),
-    detshape: (u16, u16),
     bitmode: u8,
     /// C++ morgul does not say
     #[serde(default)]
@@ -65,6 +64,8 @@ struct Header {
 #[derive(Default)]
 struct Seen {
     indices: BTreeSet<u64>,
+    /// (row, column)
+    positions: BTreeSet<(u16, u16)>,
     repeated: u64,
     corrected: u64,
     verified: u64,
@@ -75,11 +76,11 @@ struct Seen {
 
 /// What a corrected image should be: the dark image is the same as in the pedestal
 /// run, so only the signal is left. It is also turned upside down.
-fn expected_photons(args: &Args, stream: u16) -> Result<Option<Vec<u16>>> {
+fn expected_photons(args: &Args, (row, column): (u16, u16)) -> Result<Option<Vec<u16>>> {
     let (Some(signal), Some(maps)) = (args.signal, &args.gain_maps) else {
         return Ok(None);
     };
-    let (row, column) = (stream as usize % 12, stream as usize / 12);
+    let (row, column) = (row as usize, column as usize);
     let map = gains::load(maps, gains::JF9M[row / 2][column], row % 2)?;
     let energy = energy_kev(args.wavelength).context("bad wavelength")? as f32 as f64;
     let photons = |gain: &f64| (signal as f64 / (gain * energy)) as f32;
@@ -96,7 +97,8 @@ fn check_stream(args: &Args, stream: u16) -> Result<BTreeMap<u32, Seen>> {
     socket.set_rcvhwm(1000)?;
     socket.set_rcvtimeo(100)?;
     socket.connect(&format!("tcp://{}:{}", args.host, args.zmq_port + stream))?;
-    let expected = expected_photons(args, stream)?;
+    let mut expected = None;
+    let mut last_position = None;
     let mut seen = BTreeMap::<u32, Seen>::new();
     let mut last = None;
     let mut received = 0u64;
@@ -121,14 +123,13 @@ fn check_stream(args: &Args, stream: u16) -> Result<BTreeMap<u32, Seen>> {
         if (header.shape, header.bitmode) != ((1024, 256), 16) {
             bail!("unexpected image shape or bit depth");
         }
-        if header.column * header.detshape.1 + header.row != stream {
-            bail!(
-                "row {} column {} is not stream {stream}",
-                header.row,
-                header.column
-            );
+        let position = (header.row, header.column);
+        if last_position != Some(position) {
+            expected = expected_photons(args, position)?;
         }
+        last_position = Some(position);
         let run = seen.entry(header.acquisition).or_default();
+        run.positions.insert(position);
         run.bytes += chunk.len() as u64;
         run.repeated += !run.indices.insert(header.frame_index) as u64;
         run.corrected += header.corrected as u64;
@@ -219,6 +220,11 @@ fn main() -> Result<()> {
             sum(|s| s.packets_missing),
         );
         good &= sum(|s| s.corrupt + s.repeated) == 0;
+        let positions: BTreeSet<_> = streams.iter().flat_map(|s| &s.positions).collect();
+        if positions.len() != streams.len() || streams.iter().any(|s| s.positions.len() != 1) {
+            println!("run {run}: streams moved, or are from the same place");
+            good = false;
+        }
     }
     if !good {
         bail!("no images, or bad images");
