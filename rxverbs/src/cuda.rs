@@ -3,8 +3,9 @@
 //! calls `cudarc` has no safe wrapper for, and error conversion.
 
 pub use cudarc;
-use cudarc::driver::sys;
+use cudarc::driver::{CudaEvent, CudaStream, sys};
 use std::io;
+use std::sync::Arc;
 
 pub fn err(e: cudarc::driver::DriverError) -> io::Error {
     io::Error::other(format!("CUDA: {e}"))
@@ -45,4 +46,38 @@ pub fn is_device_memory(ptr: u64) -> bool {
         )
     };
     r == sys::CUresult::CUDA_SUCCESS && t == sys::CUmemorytype::CU_MEMORYTYPE_DEVICE as u32
+}
+
+/// Events for marking places in one stream, used over and over.
+///
+/// Creating or destroying an event takes a lock in the CUDA driver, which is far
+/// slower than launching a kernel when many streams do it for every image.
+pub struct EventPool {
+    stream: Arc<CudaStream>,
+    spare: Vec<CudaEvent>,
+}
+
+impl EventPool {
+    pub fn new(stream: &Arc<CudaStream>) -> Self {
+        EventPool {
+            stream: stream.clone(),
+            spare: Vec::new(),
+        }
+    }
+
+    /// An event for all the work launched on the stream so far. Only makes a new one
+    /// if none have been given back.
+    pub fn record(&mut self) -> io::Result<CudaEvent> {
+        let event = match self.spare.pop() {
+            Some(event) => event,
+            None => self.stream.context().new_event(None).map_err(err)?,
+        };
+        event.record(&self.stream).map_err(err)?;
+        Ok(event)
+    }
+
+    /// Give back an event that nobody is waiting for any more
+    pub fn give_back(&mut self, event: CudaEvent) {
+        self.spare.push(event);
+    }
 }

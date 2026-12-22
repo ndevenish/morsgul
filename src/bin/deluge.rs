@@ -110,6 +110,15 @@ struct Args {
     #[arg(long, value_name = "FILE", conflicts_with_all = ["scenario", "signal"])]
     replay: Option<std::path::PathBuf>,
 
+    /// Send the images of --replay this many times over
+    #[arg(
+        long,
+        default_value_t = 1,
+        requires = "replay",
+        conflicts_with = "pedestal"
+    )]
+    repeat: u64,
+
     /// Do not send this stream at all. Can be repeated.
     #[arg(long, value_name = "STREAM")]
     silent: Vec<usize>,
@@ -154,6 +163,7 @@ struct Simulation {
     lose_images: Vec<u64>,
     /// Send these instead of simulated images
     replay: Option<Arc<Vec<u8>>>,
+    repeat: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -309,7 +319,9 @@ impl Stream {
         let pedestal = self.simulation.as_ref().and_then(|s| s.pedestal);
         let replay = self.simulation.as_ref().and_then(|s| s.replay.as_ref());
         let frames = match (replay, pedestal) {
-            (Some(r), _) => (r.len() / FRAME_BYTES) as u64,
+            (Some(r), _) => {
+                (r.len() / FRAME_BYTES) as u64 * self.simulation.as_ref().unwrap().repeat
+            }
             (_, Some((f, l))) => 2 * f as u64 * l as u64,
             _ => frames,
         };
@@ -394,7 +406,8 @@ impl Stream {
             let image = &mut images[mode as usize];
             let packets = image.as_chunks_mut::<WIRE_PACKET_BYTES>().0;
             if let Some(replay) = &simulation.replay {
-                let pixels = &replay[i as usize * FRAME_BYTES..][..FRAME_BYTES];
+                let n = i as usize % (replay.len() / FRAME_BYTES);
+                let pixels = &replay[n * FRAME_BYTES..][..FRAME_BYTES];
                 let payloads = pixels.as_chunks::<PAYLOAD_BYTES>().0;
                 for (out, payload) in packets.iter_mut().zip(payloads) {
                     out[SPLIT_OFFSET..].copy_from_slice(payload);
@@ -503,6 +516,7 @@ impl Streams {
                         signal: args.signal.unwrap_or(0),
                         lose_images: args.lose_image.clone(),
                         replay: replay.clone(),
+                        repeat: args.repeat,
                     }),
                 silent: args.silent.contains(&index),
             };

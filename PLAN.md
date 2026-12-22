@@ -353,6 +353,23 @@ no harm **provided their slots are zeroed** (see step 2).
      morgul's format, but its own name: `/dev/shm/morgul-live-pedestals.h5`.
    - An image that cannot be corrected is sent raw, with `corrected: false` in its header.
      C++ drops them.
+   - **Cost of all 36 streams**, measured 2026-12-22 on two ports with every image corrected.
+     Nothing lost at 1 kHz (153 Gb/s) or 1.25 kHz (191 Gb/s). 1 kHz is the target.
+
+     | Per half-module image, at 1 kHz | Median | 99% are under |
+     |---|---|---|
+     | `correct` | 4.1 us | 7.0 us |
+     | `bitshuffle` | 3.2 us | 7.6 us |
+     | copy to host | 4.2 us | 6.8 us |
+
+     The GPU is running kernels 20% of the time, and kernels or copies 29%. So of each 1 ms,
+     about 0.7 ms is free. That is roughly 20 us for each half module if kernels ran one at a
+     time. `tools/gpu-profile.py` gets these numbers from an nsys profile.
+   - CPU at 1 kHz: 36 cores receiving, by design as they poll, and 6.5 for output, of which
+     LZ4 is 4.6 (about 130 us per image). At 1.25 kHz the output takes 8.6.
+   - Creating a CUDA event per image blocked the receive threads for 12-20% of the time.
+     They are now reused (`EventPool`), and the threads are never blocked. Do not create or
+     destroy CUDA objects while receiving.
 5. **Compare with C++, then real hardware.** Run the same raw frames through both and
    require identical output. Then one real module, then all 18. Needs the switch fix.
    - *C++ comparison done 2026-12-22*, with `tools/compare-cpp`. Every message is identical
@@ -380,7 +397,8 @@ both were fixed on 2026-12-22. Do not mix pedestals and data from before and aft
 - Does `daq_info` show forced gain image by image in pedestal mode? Record the headers of
   one short pedestal run.
 - Does the detector's frame counter restart each run?
-- Is there enough CPU for all 36 streams? See the estimate in step 3.
+- There is enough CPU for 36 streams at 1 kHz, but 36 of the 72 cores only poll. Is it worth
+  having one thread serve several streams?
 - Which IOC serves the new PVs (names agreed for now, see "Run settings"). Is
   `BL24I-JUNGFRAU:LIVE:` right for the status PVs?
 - Switch MAC learning: static entries, or periodic announcements by the receiver.

@@ -18,7 +18,7 @@ use rxring::{PacketRing, SlsDetectorHeader};
 use rxverbs::cuda::cudarc::driver::{
     CudaContext, CudaEvent, CudaSlice, CudaStream, DevicePtr, result,
 };
-use rxverbs::cuda::err;
+use rxverbs::cuda::{EventPool, err};
 use rxverbs::{GpuAssembler, GpuFrame, POLL_BATCH, RdmaConfig, RdmaRing};
 
 use super::calibration::{Gains, PedestalLibrary, energy_kev};
@@ -344,6 +344,7 @@ struct Pending {
 
 /// The half of a stream that deals with whole images
 struct Images<'a> {
+    events: EventPool,
     calibrator: Calibrator,
     bitshuffle: Bitshuffle,
     shuffled: u64,
@@ -394,7 +395,7 @@ impl Images<'_> {
         }
         .map_err(err)?;
         self.pending.push_back(Pending {
-            done: f.stream.record_event(None).map_err(err)?,
+            done: self.events.record()?,
             run,
             index,
             header: *f.header,
@@ -411,6 +412,7 @@ impl Images<'_> {
                 break;
             }
             let p = self.pending.pop_front().expect("just seen");
+            self.events.give_back(p.done);
             let sent = self.output.send(Output::Image {
                 run: p.run,
                 index: p.index,
@@ -447,6 +449,7 @@ pub fn receive(
     } = gpu;
     let buffers = spare.len();
     let images = RefCell::new(Images {
+        events: EventPool::new(&stream),
         calibrator,
         bitshuffle,
         shuffled,

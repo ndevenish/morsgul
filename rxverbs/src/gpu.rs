@@ -23,7 +23,7 @@ use cudarc::nvrtc::Ptx;
 use rxring::header::{FRAME_BYTES, PACKETS_PER_FRAME, PAYLOAD_BYTES};
 use rxring::{AssemblerStats, FrameTracker, PacketRing, SlsDetectorHeader, TrackedFrame};
 
-use crate::cuda::err;
+use crate::cuda::{EventPool, err};
 
 const GATHER_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/gather.ptx"));
 
@@ -79,6 +79,7 @@ pub struct GpuAssembler<R: DeviceRing> {
     scratch: u64,
     _scratch_memory: CudaSlice<u8>,
     in_flight: VecDeque<InFlight>,
+    events: EventPool,
     ring: R,
 }
 
@@ -103,6 +104,7 @@ impl<R: DeviceRing> GpuAssembler<R> {
         let scratch = scratch_memory.device_ptr(&stream).0;
         Ok(GpuAssembler {
             tracker: FrameTracker::new(),
+            events: EventPool::new(&stream),
             stream,
             gather,
             scratch,
@@ -202,7 +204,7 @@ impl<R: DeviceRing> GpuAssembler<R> {
             stream: &self.stream,
         });
         // Even if the sink failed, it may have launched something first
-        let done = self.stream.record_event(None).map_err(err)?;
+        let done = self.events.record()?;
         self.in_flight.push_back(InFlight { done, frame });
         result
     }
@@ -236,6 +238,7 @@ impl<R: DeviceRing> GpuAssembler<R> {
                 break;
             }
             let finished = self.in_flight.pop_front().expect("just seen");
+            self.events.give_back(finished.done);
             self.tracker.release(finished.frame);
         }
         Ok(())
