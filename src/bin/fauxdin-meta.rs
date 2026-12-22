@@ -8,12 +8,12 @@ use epicars::{ServerBuilder, ServerEvent, providers::IntercomProvider};
 use morsgul::pvs::{MetaPv, MetaPvOptions};
 use time::macros::format_description;
 use tokio::{select, sync::broadcast::error::RecvError};
-use tracing::{info, level_filters::LevelFilter};
-use tracing_subscriber::fmt::time::LocalTime;
+use tracing::{debug, info, level_filters::LevelFilter};
+use tracing_subscriber::{filter::Targets, fmt::time::LocalTime, prelude::*};
 
 #[derive(Parser)]
 struct Options {
-    /// Show debug output
+    /// Show every read of a PV. Twice for all debug output.
     #[clap(short, action = clap::ArgAction::Count)]
     verbose: u8,
     /// Starting value of a numeric PV, e.g. NumCapture=100. Can be repeated.
@@ -44,17 +44,25 @@ fn parse_setting(s: &str) -> Result<(String, i32), String> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 1)]
 async fn main() {
     let opts = Options::parse();
-    tracing_subscriber::fmt()
-        .with_max_level(match opts.verbose {
-            0 => LevelFilter::INFO,
-            1 => LevelFilter::DEBUG,
-            2.. => LevelFilter::TRACE,
-        })
+    // One -v is for our own messages, as epicars has many more
+    let (own, others) = match opts.verbose {
+        0 => (LevelFilter::INFO, LevelFilter::INFO),
+        1 => (LevelFilter::DEBUG, LevelFilter::INFO),
+        2 => (LevelFilter::DEBUG, LevelFilter::DEBUG),
+        3.. => (LevelFilter::TRACE, LevelFilter::TRACE),
+    };
+    let format = tracing_subscriber::fmt::layer()
         .with_timer(LocalTime::new(format_description!(
             "[year]-[month]-[day] [hour]:[minute]:[second].[subsecond digits:3]"
         )))
-        .with_target(opts.verbose != 0)
-        .with_level(opts.verbose != 0)
+        .with_target(opts.verbose > 1)
+        .with_level(opts.verbose > 1);
+    let filter = Targets::new()
+        .with_default(others)
+        .with_target(module_path!(), own);
+    tracing_subscriber::registry()
+        .with(format)
+        .with(filter)
         .init();
 
     let pvs = &opts.pvs;
@@ -123,9 +131,26 @@ async fn main() {
 
     let mut server = ServerBuilder::new(provider).start().await.unwrap();
 
+    // The widest name, so that what happened to each PV lines up
+    let name_width = [
+        MetaPv::FilePath,
+        MetaPv::FileName,
+        MetaPv::NumCapture,
+        MetaPv::NumCaptured,
+        MetaPv::Subfolder,
+        MetaPv::Ready,
+        MetaPv::RunMode,
+        MetaPv::PedestalFrames,
+        MetaPv::PedestalLoops,
+    ]
+    .map(|pv| pvs.name(pv).len() + "_RBV:".len())
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+
     let listen = server.listen_to_events();
     let listener = tokio::spawn(async move {
-        watch_lifecycle(listen).await;
+        watch_lifecycle(listen, name_width).await;
     });
 
     select! {
@@ -142,7 +167,10 @@ async fn main() {
     };
 }
 
-async fn watch_lifecycle(mut recv: tokio::sync::broadcast::Receiver<ServerEvent>) {
+async fn watch_lifecycle(
+    mut recv: tokio::sync::broadcast::Receiver<ServerEvent>,
+    name_width: usize,
+) {
     let mut peers = HashMap::new();
     let mut client_id: HashMap<u64, String> = HashMap::new();
     let mut channel_names = HashMap::new();
@@ -206,15 +234,13 @@ async fn watch_lifecycle(mut recv: tokio::sync::broadcast::Receiver<ServerEvent>
                     .and_then(|m| m.get(&channel_id))
                     .cloned()
                     .unwrap_or(format!("(Unknown {circuit_id}:{channel_id})"));
-                info!(
-                    "{name}: {:5} by {user_str}",
-                    if success {
-                        "Read".green()
-                    } else {
-                        "Read (failed) ".red()
-                    },
-                    name = channel_name.bold(),
-                );
+                let name = format!("{:name_width$}", format!("{channel_name}:")).bold();
+                // Clients may read all the time, to check that we are still here
+                if success {
+                    debug!("{name} {:5} by {user_str}", "Read".green());
+                } else {
+                    info!("{name} {} by {user_str}", "Read (failed)".red());
+                }
             }
             ServerEvent::Write {
                 circuit_id,
@@ -231,8 +257,8 @@ async fn watch_lifecycle(mut recv: tokio::sync::broadcast::Receiver<ServerEvent>
                     .cloned()
                     .unwrap_or(format!("(Unknown {circuit_id}:{channel_id})"));
                 info!(
-                    "{}: {:5} by {user_str}",
-                    channel_name.bold(),
+                    "{} {:5} by {user_str}",
+                    format!("{:name_width$}", format!("{channel_name}:")).bold(),
                     if success {
                         "Write".yellow()
                     } else {
