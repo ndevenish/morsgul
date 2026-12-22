@@ -1,5 +1,5 @@
 use clap::Parser;
-use epicars::client::{Subscription, Watcher};
+use epicars::client::Watcher;
 use itertools::multizip;
 use morsgul::utils::{SlsDetectorHeader, SlsDetectorType, get_interface_addreses_with_prefix};
 use nix::errno::Errno;
@@ -72,6 +72,7 @@ struct AcquisitionStats {
     /// How many packets did we get too late to assemble
     out_of_order: usize,
     /// How low did the image buffer queue length get?
+    #[allow(dead_code)]
     min_spare_image_buffers: Option<usize>,
 }
 
@@ -84,6 +85,7 @@ enum AcquisitionLifecycleState {
         expected_images: usize,
     },
     ImageReceived {
+        #[allow(dead_code)]
         image_number: usize,
         dropped_packets: usize,
     },
@@ -306,7 +308,7 @@ impl Receiver {
                     current_image = Some(this_image);
                 }
 
-                if stats.complete_images == expected_images as usize {
+                if stats.complete_images == expected_images {
                     break;
                 }
             } // Acquisition loop

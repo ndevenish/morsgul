@@ -210,7 +210,8 @@ fn main() {
         static_payload,
         verify_every,
     });
-    let counters: Arc<Vec<Counters>> = Arc::new((0..streams).map(|_| Counters::default()).collect());
+    let counters: Arc<Vec<Counters>> =
+        Arc::new((0..streams).map(|_| Counters::default()).collect());
     let threads: Vec<_> = (0..streams)
         .map(|s| {
             let mut c = cfg.clone();
@@ -255,7 +256,12 @@ fn main() {
             let fr: u64 = counters.iter().map(|c| c.frames.load(Relaxed)).sum();
             let d = pk - last_pk;
             let gbps = d as f64 * WIRE_PACKET_BYTES as f64 * 8.0 / dt / 1e9;
-            println!("  {:9.0} pkt/s  {:7.2} Gb/s  frames {}", d as f64 / dt, gbps, fr);
+            println!(
+                "  {:9.0} pkt/s  {:7.2} Gb/s  frames {}",
+                d as f64 / dt,
+                gbps,
+                fr
+            );
             let _ = std::io::stdout().flush();
             peak_pps = peak_pps.max((d as f64 / dt) as u64);
             peak_gbps = peak_gbps.max(gbps);
@@ -269,7 +275,8 @@ fn main() {
     // ---- summary
     let total = (Instant::now() - t0).as_secs_f64();
     let mut sum = AssemblerStats::default();
-    let (mut packets, mut frames, mut corrupt, mut verified, mut wrong, mut bad) = (0, 0, 0, 0, 0, 0);
+    let (mut packets, mut frames, mut corrupt, mut verified, mut wrong, mut bad) =
+        (0, 0, 0, 0, 0, 0);
     let mut errors = false;
     for r in &results {
         if let Some(e) = &r.error {
@@ -296,9 +303,15 @@ fn main() {
     println!("frames delivered   {frames}");
     println!("  in place         {}", sum.frames_in_place);
     println!("  repaired (copy)  {}", sum.frames_repaired);
-    println!("  incomplete       {} ({} packets missing)", sum.frames_incomplete, sum.packets_dropped);
+    println!(
+        "  incomplete       {} ({} packets missing)",
+        sum.frames_incomplete, sum.packets_dropped
+    );
     println!("frames lost        {}", sum.frames_lost);
-    println!("late / duplicate   {} / {}", sum.late_packets, sum.duplicate_packets);
+    println!(
+        "late / duplicate   {} / {}",
+        sum.late_packets, sum.duplicate_packets
+    );
     println!("bytes copied       {}", sum.bytes_copied);
     if streams > 1 || peak_pps > 0 {
         println!("peak rate          {peak_pps} pkt/s, {peak_gbps:.2} Gb/s (1 s windows)");

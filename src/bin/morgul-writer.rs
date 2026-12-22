@@ -93,6 +93,7 @@ struct Header {
     #[serde(rename = "detShape", alias = "detshape")]
     det_shape: (u16, u16),
 
+    #[allow(dead_code)]
     bitmode: u8,
     #[serde(rename = "expLength")]
     exposure_length: usize,
@@ -108,6 +109,7 @@ impl Header {
 struct SharedState {
     barrier: Arc<Barrier>,
     cancelled: Arc<AtomicBool>,
+    #[allow(dead_code)]
     listeners_ready: Arc<AtomicU16>,
     // condition_mutex: Arc<Mutex<bool>>,
     pv: SharedPV,
@@ -144,6 +146,8 @@ impl ThreadState {
 }
 
 /// Holds PV accessors for threads to get shared info from
+// TODO: `ready`, `received_frames` and `subfolder` are served but not used yet
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct SharedPV {
     filepath: Intercom<String>,
@@ -153,6 +157,7 @@ struct SharedPV {
     ready: Intercom<bool>,
     subfolder: Intercom<bool>,
 }
+#[allow(dead_code)]
 impl SharedPV {
     pub fn get_filename_template(&self) -> PathBuf {
         let path: PathBuf = [
@@ -177,8 +182,8 @@ impl SharedPV {
         self.frames.load().max(0i32) as u32
     }
     pub fn set_received_frames(&mut self, frames: u32) {
-        // self.frames.load().max(0i32) as u32
-        self.frames.store(frames.min(i32::MAX as u32) as i32);
+        self.received_frames
+            .store(frames.min(i32::MAX as u32) as i32);
     }
 }
 
@@ -246,10 +251,12 @@ enum LifeCycleState {
         expected_frames: usize,
     },
     Frame {
+        #[allow(dead_code)]
         index: usize,
         size: usize,
     },
     Complete {
+        #[allow(dead_code)]
         total_frames: usize,
     },
     NoUpdate,
@@ -380,7 +387,7 @@ fn main() {
             },
             BulkStates::Capturing => match status_update {
                 LifeCycleState::Started { .. } => (),
-                LifeCycleState::Frame { index, size } => {
+                LifeCycleState::Frame { index: _, size } => {
                     frames_seen += 1;
                     bytes_written += size;
                     progress.as_ref().unwrap().inc(1);

@@ -65,12 +65,22 @@ fn main() {
 
     let s = asm.stats();
     println!("--- summary (model) ---");
-    println!("packets received   {} (bad header: {})", arrivals.len(), s.bad_packets);
+    println!(
+        "packets received   {} (bad header: {})",
+        arrivals.len(),
+        s.bad_packets
+    );
     println!("frames delivered   {frames}");
     println!("  in place         {}", s.frames_in_place);
     println!("  repaired (copy)  {}", s.frames_repaired);
-    println!("  incomplete       {} ({} packets missing)", s.frames_incomplete, s.packets_dropped);
+    println!(
+        "  incomplete       {} ({} packets missing)",
+        s.frames_incomplete, s.packets_dropped
+    );
     println!("frames lost        {}", s.frames_lost);
-    println!("late / duplicate   {} / {}", s.late_packets, s.duplicate_packets);
+    println!(
+        "late / duplicate   {} / {}",
+        s.late_packets, s.duplicate_packets
+    );
     println!("bytes copied       {}", s.bytes_copied);
 }

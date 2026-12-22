@@ -55,10 +55,14 @@ pub fn fill_payload(frame: u64, packet: u32, out: &mut [u8]) {
 /// everything matches.
 pub fn check_payload(frame: u64, packet: u32, data: &[u8]) -> Option<usize> {
     assert_eq!(data.len(), PAYLOAD_BYTES);
-    data.as_chunks::<8>().0.iter().enumerate().find_map(|(i, chunk)| {
-        let got = u64::from_ne_bytes(*chunk);
-        (got != payload_word(frame, packet, i)).then_some(i)
-    })
+    data.as_chunks::<8>()
+        .0
+        .iter()
+        .enumerate()
+        .find_map(|(i, chunk)| {
+            let got = u64::from_ne_bytes(*chunk);
+            (got != payload_word(frame, packet, i)).then_some(i)
+        })
 }
 
 pub fn is_zero_payload(data: &[u8]) -> bool {

@@ -11,7 +11,7 @@
 //! `RdmaRing` does not rely on this (it uses `malloc_sync`/`free_sync` directly). Needs
 //! a GPU; skipped when there is no CUDA device.
 
-use cudarc::driver::{sys, CudaContext};
+use cudarc::driver::{CudaContext, sys};
 use std::sync::Arc;
 
 fn ctx() -> Option<Arc<CudaContext>> {

@@ -50,7 +50,10 @@ pub struct LandingRing {
 
 impl LandingRing {
     pub fn new(slots: usize, mirrored: bool) -> Self {
-        assert!(slots >= PACKETS_PER_FRAME, "ring must hold at least one frame");
+        assert!(
+            slots >= PACKETS_PER_FRAME,
+            "ring must hold at least one frame"
+        );
         let extra = if mirrored { PACKETS_PER_FRAME - 1 } else { 0 };
         LandingRing {
             slots,

@@ -27,7 +27,9 @@ pub fn dmabuf_fd(ptr: u64, len: usize) -> io::Result<i32> {
     if r == sys::CUresult::CUDA_SUCCESS {
         Ok(fd)
     } else {
-        Err(io::Error::other(format!("cuMemGetHandleForAddressRange: {r:?}")))
+        Err(io::Error::other(format!(
+            "cuMemGetHandleForAddressRange: {r:?}"
+        )))
     }
 }
 

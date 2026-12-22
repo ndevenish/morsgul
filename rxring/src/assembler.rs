@@ -89,7 +89,10 @@ impl Holds {
         *self.0.entry(slot).or_insert(0) += 1;
     }
     fn remove(&mut self, slot: u64) {
-        let n = self.0.get_mut(&slot).expect("releasing a slot that is not held");
+        let n = self
+            .0
+            .get_mut(&slot)
+            .expect("releasing a slot that is not held");
         *n -= 1;
         if *n == 0 {
             self.0.remove(&slot);
@@ -305,7 +308,10 @@ impl<S: SlotSource> Assembler<S> {
     /// # Panics
     /// If `held` came from a different assembler.
     pub fn release_held(&mut self, mut held: HeldFrame) {
-        assert_eq!(held.assembler_id, self.id, "HeldFrame from another assembler");
+        assert_eq!(
+            held.assembler_id, self.id,
+            "HeldFrame from another assembler"
+        );
         held.released = true;
         match std::mem::replace(&mut held.storage, HeldStorage::Scratch(Box::new([]))) {
             HeldStorage::Ring { first_slot, .. } => self.holds.remove(first_slot),
@@ -319,12 +325,17 @@ impl<S: SlotSource> Assembler<S> {
     /// # Panics
     /// If `held` came from a different assembler.
     pub fn held_data<'a>(&'a self, held: &'a HeldFrame) -> &'a [u8] {
-        assert_eq!(held.assembler_id, self.id, "HeldFrame from another assembler");
+        assert_eq!(
+            held.assembler_id, self.id,
+            "HeldFrame from another assembler"
+        );
         match &held.storage {
             // SAFETY: the slots behind `ptr` are recorded in `self.holds`, so
             // the ring has not been allowed to reuse them, and the ring lives
             // as long as the `&self` borrow.
-            HeldStorage::Ring { ptr, .. } => unsafe { std::slice::from_raw_parts(*ptr, FRAME_BYTES) },
+            HeldStorage::Ring { ptr, .. } => unsafe {
+                std::slice::from_raw_parts(*ptr, FRAME_BYTES)
+            },
             HeldStorage::Scratch(b) => b,
         }
     }

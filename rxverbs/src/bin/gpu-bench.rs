@@ -15,19 +15,19 @@
 //! `kernel`: no NIC. Times a stand-in correction kernel on frames (64 packets,
 //! 512 KiB) held in each kind of memory, reading them in place or after a copy
 //! into HBM.
+use rxring::SlotSource;
 use rxring::header::{FRAME_BYTES, PACKETS_PER_FRAME, PAYLOAD_BYTES};
 use rxring::pattern::check_payload;
-use rxring::SlotSource;
 use rxverbs::cuda::cudarc::driver::{
-    CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, DeviceRepr, LaunchConfig, PushKernelArg,
-    result as cu_result,
+    CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, DeviceRepr,
+    LaunchConfig, PushKernelArg, result as cu_result,
 };
 use rxverbs::cuda::cudarc::nvrtc::Ptx;
 use rxverbs::cuda::{err, is_device_memory};
-use std::sync::Arc;
 use rxverbs::{RdmaConfig, RdmaRing};
-use std::ffi::c_void;
 use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/bench.ptx"));
@@ -65,7 +65,11 @@ fn main() {
 // ---------------------------------------------------------------- recv
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Alloc { Host, Hbm, Cuda }
+enum Alloc {
+    Host,
+    Hbm,
+    Cuda,
+}
 
 struct StreamResult {
     packets: u64,
@@ -85,9 +89,33 @@ struct StreamResult {
 }
 
 fn recv(mut args: impl Iterator<Item = String>) {
-    let mut cfg = RdmaConfig { mirrored: false, ..Default::default() };
-    let (mut streams, mut first_core, mut alloc, mut packets, mut idle, mut hbm_node, mut cv, mut sample, mut correct, mut no_verify) =
-        (1usize, None::<usize>, Alloc::Host, 64 * 1000u64, 2u64, 1u32, false, 100u64, false, false);
+    let mut cfg = RdmaConfig {
+        mirrored: false,
+        ..Default::default()
+    };
+    let (
+        mut streams,
+        mut first_core,
+        mut alloc,
+        mut packets,
+        mut idle,
+        mut hbm_node,
+        mut cv,
+        mut sample,
+        mut correct,
+        mut no_verify,
+    ) = (
+        1usize,
+        None::<usize>,
+        Alloc::Host,
+        64 * 1000u64,
+        2u64,
+        1u32,
+        false,
+        100u64,
+        false,
+        false,
+    );
     while let Some(a) = args.next() {
         match a.as_str() {
             "--netdev" => cfg.netdev = args.next().unwrap_or_else(|| usage()),
@@ -121,7 +149,10 @@ fn recv(mut args: impl Iterator<Item = String>) {
         Alloc::Hbm => cfg.payload_node = Some(hbm_node),
         Alloc::Cuda => cfg.payload_cuda = true,
     }
-    println!("recv: alloc {alloc:?}, {streams} stream(s), {packets} packets each, ports {}..", cfg.udp_port);
+    println!(
+        "recv: alloc {alloc:?}, {streams} stream(s), {packets} packets each, ports {}..",
+        cfg.udp_port
+    );
     let handles: Vec<_> = (0..streams)
         .map(|i| {
             let mut c = cfg.clone();
@@ -140,10 +171,16 @@ fn recv(mut args: impl Iterator<Item = String>) {
     let t0 = res.iter().filter_map(|r| r.first).min();
     let t1 = res.iter().filter_map(|r| r.last).max();
     println!("\n--- summary ---");
-    println!("packets received            {total} (wrong size {})", res.iter().map(|r| r.wrong_size).sum::<u64>());
+    println!(
+        "packets received            {total} (wrong size {})",
+        res.iter().map(|r| r.wrong_size).sum::<u64>()
+    );
     if let (Some(t0), Some(t1)) = (t0, t1) {
         let s = t1.duration_since(t0).as_secs_f64();
-        println!("rate                        {:.1} Gb/s over {s:.2} s", total as f64 * PAYLOAD_BYTES as f64 * 8.0 / s / 1e9);
+        println!(
+            "rate                        {:.1} Gb/s over {s:.2} s",
+            total as f64 * PAYLOAD_BYTES as f64 * 8.0 / s / 1e9
+        );
     }
     println!("ring pages on node 0 / 1      {}", res[0].residency);
     let corrected: u64 = res.iter().map(|r| r.corrected).sum();
@@ -156,10 +193,20 @@ fn recv(mut args: impl Iterator<Item = String>) {
             res.iter().map(|r| r.lat_max).fold(0.0, f64::max) * 1e6
         );
     }
-    println!("payload ring is device mem  {}", res.iter().all(|r| r.device_mem));
-    println!("GPU-checked bad 64-bit words {bad} (of {} words)", total * (PAYLOAD_BYTES as u64 / 8));
+    println!(
+        "payload ring is device mem  {}",
+        res.iter().all(|r| r.device_mem)
+    );
+    println!(
+        "GPU-checked bad 64-bit words {bad} (of {} words)",
+        total * (PAYLOAD_BYTES as u64 / 8)
+    );
     let ctl: u64 = res.iter().map(|r| r.control_bad).sum();
-    println!("control (unwritten slot, expect {} per stream): {}", PAYLOAD_BYTES / 8, ctl / streams.max(1) as u64);
+    println!(
+        "control (unwritten slot, expect {} per stream): {}",
+        PAYLOAD_BYTES / 8,
+        ctl / streams.max(1) as u64
+    );
     println!(
         "CPU check via cuMemcpyDtoH  {} packets sampled, {} bad",
         res.iter().map(|r| r.cpu_checked).sum::<u64>(),
@@ -171,10 +218,21 @@ fn recv(mut args: impl Iterator<Item = String>) {
 }
 
 fn load(ctx: &Arc<CudaContext>, name: &str) -> CudaFunction {
-    ctx.load_module(Ptx::from_src(PTX)).expect("load PTX (was nvcc available at build time?)").load_function(name).unwrap()
+    ctx.load_module(Ptx::from_src(PTX))
+        .expect("load PTX (was nvcc available at build time?)")
+        .load_function(name)
+        .unwrap()
 }
 
-fn recv_stream(cfg: RdmaConfig, target: u64, idle: u64, uncached: bool, sample: u64, correct: bool, no_verify: bool) -> StreamResult {
+fn recv_stream(
+    cfg: RdmaConfig,
+    target: u64,
+    idle: u64,
+    uncached: bool,
+    sample: u64,
+    correct: bool,
+    no_verify: bool,
+) -> StreamResult {
     let ctx = CudaContext::new(0).map_err(err).expect("cuda");
     let verify = load(&ctx, if uncached { "verify_cv" } else { "verify" });
     let stream = ctx.new_stream().unwrap();
@@ -182,21 +240,46 @@ fn recv_stream(cfg: RdmaConfig, target: u64, idle: u64, uncached: bool, sample: 
     let slots = ring.slots() as u32;
     let base = ring.payload_base_ptr();
     let mut r = StreamResult {
-        packets: 0, bad_words: 0, control_bad: 0, cpu_checked: 0, cpu_bad: 0,
-        device_mem: is_device_memory(base), wrong_size: 0, residency: String::new(), corrected: 0, max_inflight: 0, lat_sum: 0.0, lat_max: 0.0, first: None, last: None,
+        packets: 0,
+        bad_words: 0,
+        control_bad: 0,
+        cpu_checked: 0,
+        cpu_bad: 0,
+        device_mem: is_device_memory(base),
+        wrong_size: 0,
+        residency: String::new(),
+        corrected: 0,
+        max_inflight: 0,
+        lat_sum: 0.0,
+        lat_max: 0.0,
+        first: None,
+        last: None,
     };
 
     let mut bad_dev: CudaSlice<u64> = stream.alloc_zeros(1).unwrap();
     let mut pk_dev: CudaSlice<u32> = stream.alloc_zeros(64).unwrap();
     let read_bad = |bad: &CudaSlice<u64>| stream.clone_dtoh(bad).unwrap()[0];
-    let run_verify = |bad: &CudaSlice<u64>, pk_dev: &mut CudaSlice<u32>, first_slot: u64, packets: &[u32]| {
-        stream.memcpy_htod(packets, pk_dev).unwrap();
-        let (n, frame) = (packets.len() as u32, 0u64);
-        let mut b = stream.launch_builder(&verify);
-        b.arg(&base).arg(&first_slot).arg(&slots).arg(&*pk_dev).arg(&frame).arg(bad);
-        unsafe { b.launch(LaunchConfig { grid_dim: (n, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }).unwrap() };
-        stream.synchronize().unwrap();
-    };
+    let run_verify =
+        |bad: &CudaSlice<u64>, pk_dev: &mut CudaSlice<u32>, first_slot: u64, packets: &[u32]| {
+            stream.memcpy_htod(packets, pk_dev).unwrap();
+            let (n, frame) = (packets.len() as u32, 0u64);
+            let mut b = stream.launch_builder(&verify);
+            b.arg(&base)
+                .arg(&first_slot)
+                .arg(&slots)
+                .arg(&*pk_dev)
+                .arg(&frame)
+                .arg(bad);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (n, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap()
+            };
+            stream.synchronize().unwrap();
+        };
 
     // Control: the last slot has not been written yet, so every word must fail.
     // (For cuda this is the 0xEE sentinel; for host/hbm, zero pages.)
@@ -257,9 +340,12 @@ fn recv_stream(cfg: RdmaConfig, target: u64, idle: u64, uncached: bool, sample: 
         }
         // Sample some packets on the CPU, through a device-to-host copy
         for i in 0..n {
-            if (r.packets + i as u64) % sample == 0 {
+            if (r.packets + i as u64).is_multiple_of(sample) {
                 if cfg.payload_cuda {
-                    unsafe { cu_result::memcpy_dtoh_sync(&mut cpu_buf, ring.payload_device_ptr(idx[i])).unwrap() };
+                    unsafe {
+                        cu_result::memcpy_dtoh_sync(&mut cpu_buf, ring.payload_device_ptr(idx[i]))
+                            .unwrap()
+                    };
                 } else {
                     cpu_buf.copy_from_slice(ring.payload(idx[i]));
                 }
@@ -272,17 +358,16 @@ fn recv_stream(cfg: RdmaConfig, target: u64, idle: u64, uncached: bool, sample: 
             for i in 0..n {
                 if pk[i] == 0 {
                     frame_first = Some(idx[i]);
-                } else if pk[i] as usize == PACKETS_PER_FRAME - 1 {
-                    if let Some(first) = frame_first.take().filter(|&fst| fst + 63 == idx[i]) {
-                        if (first % slots as u64) as usize + PACKETS_PER_FRAME <= slots as usize {
-                            let t_launch = Instant::now();
-                            launch_correct(&cstream, f, calib, ring.payload_device_ptr(first), out_dev);
-                            let ev = cstream.record_event(None).unwrap();
-                            inflight.push_back((ev, idx[i] + 1, t_launch));
-                            r.corrected += 1;
-                            r.max_inflight = r.max_inflight.max(inflight.len());
-                        }
-                    }
+                } else if pk[i] as usize == PACKETS_PER_FRAME - 1
+                    && let Some(first) = frame_first.take().filter(|&fst| fst + 63 == idx[i])
+                    && (first % slots as u64) as usize + PACKETS_PER_FRAME <= slots as usize
+                {
+                    let t_launch = Instant::now();
+                    launch_correct(&cstream, f, calib, ring.payload_device_ptr(first), out_dev);
+                    let ev = cstream.record_event(None).unwrap();
+                    inflight.push_back((ev, idx[i] + 1, t_launch));
+                    r.corrected += 1;
+                    r.max_inflight = r.max_inflight.max(inflight.len());
                 }
             }
         } else {
@@ -292,7 +377,9 @@ fn recv_stream(cfg: RdmaConfig, target: u64, idle: u64, uncached: bool, sample: 
     }
     r.bad_words = read_bad(&bad_dev);
     r.wrong_size = ring.wrong_size_packets();
-    if !cfg.payload_cuda { r.residency = residency(base, slots as usize * PAYLOAD_BYTES); }
+    if !cfg.payload_cuda {
+        r.residency = residency(base, slots as usize * PAYLOAD_BYTES);
+    }
     r
 }
 
@@ -331,22 +418,45 @@ fn make_calib(stream: &Arc<CudaStream>) -> Calib {
     for m in 0..3 {
         let g: Vec<f64> = (0..HM_PIXELS).map(|i| gain_at(m, i)).collect();
         let p: Vec<f32> = (0..HM_PIXELS).map(|i| ped_at(m, i)).collect();
-        let (gd, pd) = (stream.clone_htod(&g).unwrap(), stream.clone_htod(&p).unwrap());
-        gains[m] = { let (x, guard) = gd.device_ptr(stream); drop(guard); x };
-        peds[m] = { let (x, guard) = pd.device_ptr(stream); drop(guard); x };
+        let (gd, pd) = (
+            stream.clone_htod(&g).unwrap(),
+            stream.clone_htod(&p).unwrap(),
+        );
+        gains[m] = {
+            let (x, guard) = gd.device_ptr(stream);
+            drop(guard);
+            x
+        };
+        peds[m] = {
+            let (x, guard) = pd.device_ptr(stream);
+            drop(guard);
+            x
+        };
         gk.push(gd);
         pk.push(pd);
     }
     stream.synchronize().unwrap();
-    Calib { gains: Ptrs3(gains), peds: Ptrs3(peds), _keep: (gk, pk) }
+    Calib {
+        gains: Ptrs3(gains),
+        peds: Ptrs3(peds),
+        _keep: (gk, pk),
+    }
 }
 
 /// morgul's launch: grid (HM_WIDTH/32, HM_HEIGHT/32), block (32, 32), one half module
 fn launch_correct(stream: &Arc<CudaStream>, f: &CudaFunction, c: &Calib, src: u64, out: u64) {
     let energy_kev = 1.0f32;
     let mut b = stream.launch_builder(f);
-    b.arg(&c.gains).arg(&c.peds).arg(&src).arg(&out).arg(&energy_kev);
-    let cfg = LaunchConfig { grid_dim: ((HM_WIDTH / 32) as u32, (HM_HEIGHT / 32) as u32, 1), block_dim: (32, 32, 1), shared_mem_bytes: 0 };
+    b.arg(&c.gains)
+        .arg(&c.peds)
+        .arg(&src)
+        .arg(&out)
+        .arg(&energy_kev);
+    let cfg = LaunchConfig {
+        grid_dim: ((HM_WIDTH / 32) as u32, (HM_HEIGHT / 32) as u32, 1),
+        block_dim: (32, 32, 1),
+        shared_mem_bytes: 0,
+    };
     unsafe { b.launch(cfg).unwrap() };
 }
 
@@ -370,7 +480,9 @@ fn cpu_correct(raw: &[u16]) -> Vec<u16> {
 
 /// The test frames' raw content: pixel `i` of the whole buffer
 fn raw_pixel(i: usize) -> u16 {
-    ((i / 2) as u32).wrapping_mul(0x9E3779B1).wrapping_shr(16 * (i as u32 % 2)) as u16
+    ((i / 2) as u32)
+        .wrapping_mul(0x9E3779B1)
+        .wrapping_shr(16 * (i as u32 % 2)) as u16
 }
 
 /// Buffer holding `n` frames in one kind of memory
@@ -399,8 +511,17 @@ fn pin_with_nic(ptr: u64, len: usize) {
         assert!(!list.is_null() && n > 0, "no RDMA device");
         let ctx = ibv_open_device(*list);
         let pd = ibv_alloc_pd(ctx);
-        let mr = ibv_reg_mr(pd, ptr as *mut c_void, len, ibv_access_flags::IBV_ACCESS_LOCAL_WRITE.0 as i32);
-        assert!(!mr.is_null(), "ibv_reg_mr: {}", std::io::Error::last_os_error());
+        let mr = ibv_reg_mr(
+            pd,
+            ptr as *mut c_void,
+            len,
+            ibv_access_flags::IBV_ACCESS_LOCAL_WRITE.0 as i32,
+        );
+        assert!(
+            !mr.is_null(),
+            "ibv_reg_mr: {}",
+            std::io::Error::last_os_error()
+        );
         // leaked on purpose: the registration lives as long as the process
     }
 }
@@ -410,25 +531,48 @@ fn alloc_buf(stream: &Arc<CudaStream>, kind: &'static str, len: usize, hbm_node:
         match kind {
             "cuda" => {
                 let (s, p) = dev_alloc(stream, len, 0x55);
-                Buf { ptr: p, len, _keep: Some(s) }
+                Buf {
+                    ptr: p,
+                    len,
+                    _keep: Some(s),
+                }
             }
             _ => {
                 let rw = libc::PROT_READ | libc::PROT_WRITE;
-                let p = libc::mmap(std::ptr::null_mut(), len, rw, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+                let p = libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    rw,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
                 assert!(p != libc::MAP_FAILED);
                 if kind == "hbm" {
                     let mask: u64 = 1 << hbm_node;
-                    assert_eq!(libc::syscall(libc::SYS_mbind, p, len, 2, &mask as *const u64, 64usize, 0), 0, "mbind");
+                    assert_eq!(
+                        libc::syscall(libc::SYS_mbind, p, len, 2, &mask as *const u64, 64usize, 0),
+                        0,
+                        "mbind"
+                    );
                 }
                 // Fill with varied 14-bit pixels + gain bits
                 let s = std::slice::from_raw_parts_mut(p as *mut u32, len / 4);
                 for (i, w) in s.iter_mut().enumerate() {
                     *w = (i as u32).wrapping_mul(0x9E3779B1);
                 }
-                if std::env::var_os("DEBUG_RES").is_some() { eprintln!("{kind}: after fill {}", residency(p as u64, len)); }
+                if std::env::var_os("DEBUG_RES").is_some() {
+                    eprintln!("{kind}: after fill {}", residency(p as u64, len));
+                }
                 pin_with_nic(p as u64, len);
-                if std::env::var_os("DEBUG_RES").is_some() { eprintln!("{kind}: after pin  {}", residency(p as u64, len)); }
-                Buf { ptr: p as u64, len, _keep: None }
+                if std::env::var_os("DEBUG_RES").is_some() {
+                    eprintln!("{kind}: after pin  {}", residency(p as u64, len));
+                }
+                Buf {
+                    ptr: p as u64,
+                    len,
+                    _keep: None,
+                }
             }
         }
     }
@@ -437,9 +581,21 @@ fn alloc_buf(stream: &Arc<CudaStream>, kind: &'static str, len: usize, hbm_node:
 /// Which NUMA nodes the pages of a host buffer are on, via move_pages (no move)
 fn residency(ptr: u64, len: usize) -> String {
     let n = len / 4096;
-    let pages: Vec<*mut c_void> = (0..n).map(|i| (ptr as usize + i * 4096) as *mut c_void).collect();
+    let pages: Vec<*mut c_void> = (0..n)
+        .map(|i| (ptr as usize + i * 4096) as *mut c_void)
+        .collect();
     let mut st = vec![-1i32; n];
-    unsafe { libc::syscall(libc::SYS_move_pages, 0, n, pages.as_ptr(), std::ptr::null::<i32>(), st.as_mut_ptr(), 0) };
+    unsafe {
+        libc::syscall(
+            libc::SYS_move_pages,
+            0,
+            n,
+            pages.as_ptr(),
+            std::ptr::null::<i32>(),
+            st.as_mut_ptr(),
+            0,
+        )
+    };
     let c = |node: i32| st.iter().filter(|&&s| s == node).count() * 100 / n;
     format!("{}% / {}%", c(0), c(1))
 }
@@ -452,19 +608,31 @@ fn kernel_real(mib: usize, nstreams: usize, hbm_node: u32) {
     let streams: Vec<Arc<CudaStream>> = (0..nstreams).map(|_| ctx.new_stream().unwrap()).collect();
     let calib = make_calib(&streams[0]);
     let nframes = (mib << 20) / FRAME_BYTES;
-    let per: Vec<_> = streams.iter().map(|s| (dev_alloc(s, FRAME_BYTES, 0), dev_alloc(s, FRAME_BYTES, 0))).collect();
-    let (outs, stages): (Vec<u64>, Vec<u64>) = per.iter().map(|((_, o), (_, st))| (*o, *st)).unzip();
+    let per: Vec<_> = streams
+        .iter()
+        .map(|s| (dev_alloc(s, FRAME_BYTES, 0), dev_alloc(s, FRAME_BYTES, 0)))
+        .collect();
+    let (outs, stages): (Vec<u64>, Vec<u64>) =
+        per.iter().map(|((_, o), (_, st))| (*o, *st)).unzip();
     println!(
         "morgul jungfrau_image_corrections, {} frames of {} KiB (one half module each), {nstreams} stream(s), one frame per launch",
-        nframes, FRAME_BYTES >> 10
+        nframes,
+        FRAME_BYTES >> 10
     );
     println!(
-        "{:<6} {:<8} {:>10} {:>10} {:>10} {:>14}  {:<8} {}",
-        "memory", "access", "cold GB/s", "warm GB/s", "frames/s", "latency/frame", "output", "pages on node 0/1 after"
+        "{:<6} {:<8} {:>10} {:>10} {:>10} {:>14}  {:<8} pages on node 0/1 after",
+        "memory", "access", "cold GB/s", "warm GB/s", "frames/s", "latency/frame", "output"
     );
     // Expected corrected output of frame 0 and of the last frame, computed on the CPU
-    let raw_of = |frame: usize| -> Vec<u16> { (0..HM_PIXELS).map(|p| raw_pixel(frame * HM_PIXELS + p)).collect() };
-    let expect = [(0usize, cpu_correct(&raw_of(0))), (nframes - 1, cpu_correct(&raw_of(nframes - 1)))];
+    let raw_of = |frame: usize| -> Vec<u16> {
+        (0..HM_PIXELS)
+            .map(|p| raw_pixel(frame * HM_PIXELS + p))
+            .collect()
+    };
+    let expect = [
+        (0usize, cpu_correct(&raw_of(0))),
+        (nframes - 1, cpu_correct(&raw_of(nframes - 1))),
+    ];
 
     for kind in ["host", "cuda"] {
         let len = nframes * FRAME_BYTES;
@@ -490,8 +658,12 @@ fn kernel_real(mib: usize, nstreams: usize, hbm_node: u32) {
                 let si = l % nstreams;
                 let s = &streams[si];
                 let src = if copy {
-                    let host = unsafe { std::slice::from_raw_parts(frame_src(fidx) as *const u8, FRAME_BYTES) };
-                    unsafe { cu_result::memcpy_htod_async(stages[si], host, s.cu_stream()).unwrap() };
+                    let host = unsafe {
+                        std::slice::from_raw_parts(frame_src(fidx) as *const u8, FRAME_BYTES)
+                    };
+                    unsafe {
+                        cu_result::memcpy_htod_async(stages[si], host, s.cu_stream()).unwrap()
+                    };
                     stages[si]
                 } else {
                     frame_src(fidx)
@@ -526,25 +698,37 @@ fn kernel_real(mib: usize, nstreams: usize, hbm_node: u32) {
                 streams[0].synchronize().unwrap();
                 let mut got = vec![0u8; FRAME_BYTES];
                 unsafe { cu_result::memcpy_dtoh_sync(&mut got, outs[0]).unwrap() };
-                let got16: Vec<u16> = got.chunks_exact(2).map(|b| u16::from_ne_bytes([b[0], b[1]])).collect();
+                let got16: Vec<u16> = got
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| u16::from_ne_bytes([b[0], b[1]]))
+                    .collect();
                 ok &= &got16 == want;
             }
             let frames = (nframes * 2) as f64;
             println!(
                 "{:<6} {:<8} {:>10.1} {:>10.1} {:>10.0} {:>12.1} us  {:<8} {}",
-                kind, access,
+                kind,
+                access,
                 (nframes * FRAME_BYTES) as f64 / cold / 1e9,
                 frames * FRAME_BYTES as f64 / best / 1e9,
-                frames / best, lat * 1e6,
+                frames / best,
+                lat * 1e6,
                 if ok { "matches CPU" } else { "MISMATCH" },
-                if kind == "cuda" { "(cuMemAlloc)".to_string() } else { residency(buf.ptr, buf.len) }
+                if kind == "cuda" {
+                    "(cuMemAlloc)".to_string()
+                } else {
+                    residency(buf.ptr, buf.len)
+                }
             );
         }
     }
 }
 
 fn kernel(mut args: impl Iterator<Item = String>) {
-    let (mut batch, mut mib, mut hbm_node, mut real, mut gpu_streams) = (1usize, 512usize, 1u32, true, 1usize);
+    let (mut batch, mut mib, mut hbm_node, mut real, mut gpu_streams) =
+        (1usize, 512usize, 1u32, true, 1usize);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--kernel" => {
@@ -578,17 +762,23 @@ fn kernel(mut args: impl Iterator<Item = String>) {
     let done: Vec<CudaEvent> = (0..STAGES).map(|_| ctx.new_event(None).unwrap()).collect();
     println!(
         "{} MiB of frames ({} frames of {} KiB, {batch} per launch), pedestal and output in HBM",
-        nframes * FRAME_BYTES >> 20, nframes, FRAME_BYTES >> 10
+        (nframes * FRAME_BYTES) >> 20,
+        nframes,
+        FRAME_BYTES >> 10
     );
     println!(
-        "{:<6} {:<8} {:>10} {:>10} {:>12} {:>14}  {}",
-        "memory", "access", "cold GB/s", "warm GB/s", "frames/s", "latency/launch", "pages on node 0/1 after"
+        "{:<6} {:<8} {:>10} {:>10} {:>12} {:>14}  pages on node 0/1 after",
+        "memory", "access", "cold GB/s", "warm GB/s", "frames/s", "latency/launch"
     );
 
     let launch = |src: u64, s: &Arc<CudaStream>| {
         let mut b = s.launch_builder(&correct);
         b.arg(&src).arg(&ped).arg(&out);
-        let cfg = LaunchConfig { grid_dim: ((FRAME_BYTES / 16 / 256) as u32, batch as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let cfg = LaunchConfig {
+            grid_dim: ((FRAME_BYTES / 16 / 256) as u32, batch as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
         unsafe { b.launch(cfg).unwrap() };
     };
 
@@ -646,10 +836,17 @@ fn kernel(mut args: impl Iterator<Item = String>) {
             let lat = t.elapsed() / 200;
             println!(
                 "{:<6} {:<8} {:>10.1} {:>10.1} {:>12.0} {:>12.1} us  {}",
-                kind, access,
+                kind,
+                access,
                 (launches * batch * FRAME_BYTES) as f64 / cold / 1e9,
-                frames * FRAME_BYTES as f64 / secs / 1e9, frames / secs, lat.as_secs_f64() * 1e6,
-                if kind == "cuda" { "(cuMemAlloc)".to_string() } else { residency(buf.ptr, buf.len) }
+                frames * FRAME_BYTES as f64 / secs / 1e9,
+                frames / secs,
+                lat.as_secs_f64() * 1e6,
+                if kind == "cuda" {
+                    "(cuMemAlloc)".to_string()
+                } else {
+                    residency(buf.ptr, buf.len)
+                }
             );
         }
     }

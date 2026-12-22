@@ -92,7 +92,12 @@ fn rc_err(what: impl std::fmt::Display, rc: i32) -> io::Error {
 fn ibdev_for_netdev(netdev: &str) -> io::Result<String> {
     let path = format!("/sys/class/net/{netdev}/device/infiniband");
     std::fs::read_dir(&path)
-        .map_err(|e| io::Error::new(e.kind(), format!("no RDMA device for {netdev} ({path}): {e}")))?
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("no RDMA device for {netdev} ({path}): {e}"),
+            )
+        })?
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .find(|n| !n.starts_with('.'))
         .ok_or_else(|| io::Error::other(format!("no RDMA device listed under {path}")))
@@ -224,7 +229,9 @@ impl RdmaRing {
             }
             for &dev in std::slice::from_raw_parts(list, num as usize) {
                 // ibv_get_device_name: e.g. "mlx5_0"
-                if CStr::from_ptr(ibv_get_device_name(dev)).to_bytes() == self.device_name.as_bytes() {
+                if CStr::from_ptr(ibv_get_device_name(dev)).to_bytes()
+                    == self.device_name.as_bytes()
+                {
                     // ibv_open_device: a context for issuing verbs to the device
                     self.ctx = ibv_open_device(dev);
                 }
@@ -269,7 +276,9 @@ impl RdmaRing {
                 // documents for cudaMalloc memory (runtime API) but not explicitly
                 // for cuMemAlloc. tests/cudarc_free_semantics.rs guards it.
                 let dptr = cu_result::malloc_sync(ring_bytes).map_err(err)?;
-                let buf = ctx.default_stream().upgrade_device_ptr::<u8>(dptr, ring_bytes);
+                let buf = ctx
+                    .default_stream()
+                    .upgrade_device_ptr::<u8>(dptr, ring_bytes);
                 self.payload_base = dptr as *mut u8;
                 self.cuda_buf = Some(buf);
                 // Sentinel, so a slot the NIC never wrote cannot match the pattern
@@ -278,7 +287,9 @@ impl RdmaRing {
                 // One memfd mapped at two adjacent addresses: slot s and slot
                 // s + slots are the same memory.
                 self.payload_fd = libc::memfd_create(c"rxproto-ring".as_ptr(), libc::MFD_CLOEXEC);
-                if self.payload_fd < 0 || libc::ftruncate(self.payload_fd, ring_bytes as libc::off_t) != 0 {
+                if self.payload_fd < 0
+                    || libc::ftruncate(self.payload_fd, ring_bytes as libc::off_t) != 0
+                {
                     return Err(os_err("memfd ring"));
                 }
                 self.payload_map_len = 2 * ring_bytes;
@@ -328,12 +339,23 @@ impl RdmaRing {
             if let Some(node) = self.payload_node.filter(|_| !self.payload_cuda) {
                 let mask: u64 = 1 << node;
                 // mbind(MPOL_BIND): allocate only from `node`
-                if libc::syscall(libc::SYS_mbind, self.payload_base, self.payload_map_len, 2, &mask as *const u64, 64usize, 0) != 0 {
+                if libc::syscall(
+                    libc::SYS_mbind,
+                    self.payload_base,
+                    self.payload_map_len,
+                    2,
+                    &mask as *const u64,
+                    64usize,
+                    0,
+                ) != 0
+                {
                     return Err(os_err("mbind payload ring"));
                 }
             }
             // MADV_POPULATE_WRITE
-            if !self.payload_cuda && libc::madvise(self.payload_base.cast(), self.payload_map_len, 23) != 0 {
+            if !self.payload_cuda
+                && libc::madvise(self.payload_base.cast(), self.payload_map_len, 23) != 0
+            {
                 return Err(os_err("populate payload ring"));
             }
 
@@ -361,16 +383,33 @@ impl RdmaRing {
                 // work requests use as the buffer address. The MR keeps its
                 // own reference to the dma-buf, so the fd can be closed.
                 let fd = crate::cuda::dmabuf_fd(self.payload_base as u64, self.payload_map_len)?;
-                let mr = ibv_reg_dmabuf_mr(self.pd, 0, self.payload_map_len, self.payload_base as u64, fd, access);
+                let mr = ibv_reg_dmabuf_mr(
+                    self.pd,
+                    0,
+                    self.payload_map_len,
+                    self.payload_base as u64,
+                    fd,
+                    access,
+                );
                 libc::close(fd);
                 mr
             } else {
-                ibv_reg_mr(self.pd, self.payload_base.cast(), self.payload_map_len, access)
+                ibv_reg_mr(
+                    self.pd,
+                    self.payload_base.cast(),
+                    self.payload_map_len,
+                    access,
+                )
             };
             if self.payload_mr.is_null() {
                 return Err(os_err("ibv_reg_mr payload"));
             }
-            self.header_mr = ibv_reg_mr(self.pd, self.header_base.cast(), self.header_map_len, access);
+            self.header_mr = ibv_reg_mr(
+                self.pd,
+                self.header_base.cast(),
+                self.header_map_len,
+                access,
+            );
             if self.header_mr.is_null() {
                 return Err(os_err("ibv_reg_mr headers"));
             }
@@ -399,7 +438,9 @@ impl RdmaRing {
             };
             self.qp = ibv_create_qp(self.pd, &mut qa);
             if self.qp.is_null() {
-                return Err(os_err("ibv_create_qp (raw packet; need root or CAP_NET_RAW)"));
+                return Err(os_err(
+                    "ibv_create_qp (raw packet; need root or CAP_NET_RAW)",
+                ));
             }
 
             // ibv_modify_qp: a new QP is in RESET. INIT binds it to port 1.
@@ -470,7 +511,11 @@ impl RdmaRing {
         let payload_lkey = unsafe { (*self.payload_mr).lkey };
         while self.posted < limit {
             let n = POST_BATCH.min((limit - self.posted) as usize);
-            let mut sge = [[ibv_sge { addr: 0, length: 0, lkey: 0 }; 2]; POST_BATCH];
+            let mut sge = [[ibv_sge {
+                addr: 0,
+                length: 0,
+                lkey: 0,
+            }; 2]; POST_BATCH];
             let mut wr = [ibv_recv_wr {
                 wr_id: 0,
                 next: null_mut(),
@@ -483,7 +528,8 @@ impl RdmaRing {
                 // the header buffer, the remaining PAYLOAD_BYTES to the slot
                 *entries = [
                     ibv_sge {
-                        addr: self.header_base as u64 + (s * HEADER_STRIDE + HEADER_SGE_OFFSET) as u64,
+                        addr: self.header_base as u64
+                            + (s * HEADER_STRIDE + HEADER_SGE_OFFSET) as u64,
                         length: SPLIT_OFFSET as u32,
                         lkey: header_lkey,
                     },
@@ -498,7 +544,11 @@ impl RdmaRing {
                 wr[i].wr_id = self.posted + i as u64;
                 wr[i].sg_list = sge[i].as_mut_ptr();
                 wr[i].num_sge = 2;
-                wr[i].next = if i + 1 < n { &mut wr[i + 1] } else { null_mut() };
+                wr[i].next = if i + 1 < n {
+                    &mut wr[i + 1]
+                } else {
+                    null_mut()
+                };
             }
             let mut bad: *mut ibv_recv_wr = null_mut();
             // ibv_post_recv: hand a linked list of WRs to the receive queue;
@@ -582,7 +632,11 @@ impl RdmaRing {
 
     fn header_ptr(&self, k: u64) -> *mut SlsDetectorHeader {
         let s = (k % self.slots as u64) as usize;
-        unsafe { self.header_base.add(s * HEADER_STRIDE + SLS_HEADER_OFFSET).cast() }
+        unsafe {
+            self.header_base
+                .add(s * HEADER_STRIDE + SLS_HEADER_OFFSET)
+                .cast()
+        }
     }
 }
 
@@ -595,9 +649,14 @@ impl SlotSource for RdmaRing {
     }
 
     fn payload(&self, k: u64) -> &[u8] {
-        assert!(!self.payload_cuda, "payload ring is in GPU memory; the CPU cannot read it");
+        assert!(
+            !self.payload_cuda,
+            "payload ring is in GPU memory; the CPU cannot read it"
+        );
         let s = (k % self.slots as u64) as usize;
-        unsafe { std::slice::from_raw_parts(self.payload_base.add(s * PAYLOAD_BYTES), PAYLOAD_BYTES) }
+        unsafe {
+            std::slice::from_raw_parts(self.payload_base.add(s * PAYLOAD_BYTES), PAYLOAD_BYTES)
+        }
     }
 
     fn contiguous(&self, k: u64, n: usize) -> Option<&[u8]> {

@@ -119,7 +119,10 @@ fn pattern_matches_cpp() {
     assert_eq!(rxring::pattern::mix64(1), 0x5692_161D_100B_05E5);
     let mut rng = rxring::pattern::Rng::new(1);
     assert_eq!(rng.next_u64(), 0x910A_2DEC_8902_5CC1);
-    assert_eq!(rxring::pattern::payload_word(1234, 17, 99), 0xB068_3478_E472_1343);
+    assert_eq!(
+        rxring::pattern::payload_word(1234, 17, 99),
+        0xB068_3478_E472_1343
+    );
 
     // The whole of a lossy, reordered scenario
     let cfg = ScenarioConfig {
@@ -218,7 +221,10 @@ fn wrap_at_every_offset() {
             assert_eq!(r.corrupt_frames, 0, "d={d} mirrored={mirrored}");
             assert_eq!(r.stats.frames_incomplete, 1);
             let expect_repaired = if mirrored { 0 } else { 2 };
-            assert_eq!(r.stats.frames_repaired, expect_repaired, "d={d} mirrored={mirrored}");
+            assert_eq!(
+                r.stats.frames_repaired, expect_repaired,
+                "d={d} mirrored={mirrored}"
+            );
             assert_eq!(r.stats.frames_in_place, 19 - expect_repaired);
         }
     }
@@ -329,7 +335,12 @@ fn random_stress() {
             // Every delivered frame reports exactly the packets that arrived
             let mut received = 0u64;
             for d in &r.frames {
-                assert_eq!(truth.get(&d.frame), Some(&d.mask), "seed {seed} frame {}", d.frame);
+                assert_eq!(
+                    truth.get(&d.frame),
+                    Some(&d.mask),
+                    "seed {seed} frame {}",
+                    d.frame
+                );
                 received += d.mask.count_ones() as u64;
             }
             // ...and every frame with any packet at all was delivered
@@ -348,7 +359,10 @@ fn random_stress() {
             );
 
             // Repeating the run gives identical results
-            assert_eq!(run(&stream, 16 * PACKETS_PER_FRAME, mirrored).stats, r.stats);
+            assert_eq!(
+                run(&stream, 16 * PACKETS_PER_FRAME, mirrored).stats,
+                r.stats
+            );
         }
     }
 }
@@ -364,7 +378,9 @@ fn feed_holding(
     let mut payload = vec![0u8; PAYLOAD_BYTES];
     for a in arrivals {
         fill_payload(a.frame, a.packet, &mut payload);
-        let k = asm.ring_mut().land(&make_header(a.frame, a.packet), &payload)?;
+        let k = asm
+            .ring_mut()
+            .land(&make_header(a.frame, a.packet), &payload)?;
         asm.on_completion(k, &mut |f: &mut Frame<'_>| held.push(f.hold()));
     }
     Ok(())
@@ -408,7 +424,10 @@ fn held_frame_blocks_reuse_until_released() {
     let mut overrun_at = None;
     for a in perfect_stream(1001, 10) {
         fill_payload(a.frame, a.packet, &mut payload);
-        match asm.ring_mut().land(&make_header(a.frame, a.packet), &payload) {
+        match asm
+            .ring_mut()
+            .land(&make_header(a.frame, a.packet), &payload)
+        {
             Ok(k) => asm.on_completion(k, &mut sink),
             Err(_) => {
                 overrun_at = Some(a);
@@ -423,7 +442,11 @@ fn held_frame_blocks_reuse_until_released() {
 
     asm.release_held(held.pop().unwrap());
     fill_payload(at.frame, at.packet, &mut payload);
-    assert!(asm.ring_mut().land(&make_header(at.frame, at.packet), &payload).is_ok());
+    assert!(
+        asm.ring_mut()
+            .land(&make_header(at.frame, at.packet), &payload)
+            .is_ok()
+    );
 }
 
 #[test]

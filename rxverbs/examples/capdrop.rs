@@ -31,7 +31,10 @@ struct Data {
 /// Remove CAP_NET_RAW from the calling thread's capability sets (irreversible for it)
 fn drop_net_raw() -> std::io::Result<()> {
     const V3: u32 = 0x2008_0522;
-    let mut hdr = Header { version: V3, pid: 0 }; // pid 0 = calling thread
+    let mut hdr = Header {
+        version: V3,
+        pid: 0,
+    }; // pid 0 = calling thread
     let mut data = [Data::default(); 2];
     unsafe {
         if libc::syscall(libc::SYS_capget, &mut hdr, data.as_mut_ptr()) != 0 {
@@ -81,7 +84,9 @@ fn run(i: usize, netdev: &str, target: u64, cuda: bool, drop_here: bool) -> Resu
     let (mut got, mut last, mut quiet) = (0u64, Instant::now(), Instant::now());
     let start = Instant::now();
     while got < target && quiet.elapsed() < Duration::from_secs(4) {
-        let n = ring.poll(&mut idx).map_err(|e| format!("poll after drop: {e}"))?;
+        let n = ring
+            .poll(&mut idx)
+            .map_err(|e| format!("poll after drop: {e}"))?;
         if n > 0 {
             got += n as u64;
             ring.release(idx[n - 1] + 1);
@@ -99,8 +104,14 @@ fn run(i: usize, netdev: &str, target: u64, cuda: bool, drop_here: bool) -> Resu
 }
 
 fn main() {
-    let (mut netdev, mut threads, mut packets, mut cuda, mut mode, mut hold) =
-        ("ens3f0np0".to_string(), 1usize, 1_000_000u64, false, "thread".to_string(), 0u64);
+    let (mut netdev, mut threads, mut packets, mut cuda, mut mode, mut hold) = (
+        "ens3f0np0".to_string(),
+        1usize,
+        1_000_000u64,
+        false,
+        "thread".to_string(),
+        0u64,
+    );
     let mut a = std::env::args().skip(1);
     while let Some(arg) = a.next() {
         match arg.as_str() {
@@ -137,7 +148,10 @@ fn main() {
     println!("main raw socket errno now: {}", raw_socket_errno());
     if hold > 0 {
         // rings are gone; pause so `rdma res show qp` can be checked from outside
-        println!("all rings dropped; holding {hold}s (pid {})", std::process::id());
+        println!(
+            "all rings dropped; holding {hold}s (pid {})",
+            std::process::id()
+        );
         std::thread::sleep(Duration::from_secs(hold));
     }
     std::process::exit(failed as i32);

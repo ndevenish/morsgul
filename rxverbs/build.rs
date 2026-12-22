@@ -14,7 +14,15 @@ fn main() {
         }
     });
     let ok = Command::new(&nvcc)
-        .args(["-ptx", "-arch=sm_90", "-O3", "-std=c++20", "--expt-relaxed-constexpr", "kernels/bench.cu", "-o"])
+        .args([
+            "-ptx",
+            "-arch=sm_90",
+            "-O3",
+            "-std=c++20",
+            "--expt-relaxed-constexpr",
+            "kernels/bench.cu",
+            "-o",
+        ])
         .arg(&out)
         .status()
         .map(|s| s.success())
