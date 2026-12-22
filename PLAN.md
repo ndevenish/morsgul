@@ -173,6 +173,8 @@ use that copy. It is dropped when every stream that took part has ended.
 - **Late updates:** the start script must set the PVs well before the trigger. The
   receiver cannot enforce this, so it logs an error if a PV changed just before
   the freeze or soon after it.
+- **A PV's monitor dies** (a bug, not an IOC that is away): stop with an error once no run is
+  in progress, as later runs could get old settings.
 - **Never-read PV:** report an error for that run. Do not panic.
 - **IOC disconnected:** an epicars `Watcher` keeps returning the last value and
   does not say it is stale. So every PV is also read every 2 s, and a run that starts

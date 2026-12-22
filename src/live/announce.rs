@@ -7,6 +7,7 @@
 
 use std::io;
 use std::net::Ipv4Addr;
+use std::panic::{UnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -66,6 +67,11 @@ fn announce(netdev: &str) -> Result<()> {
     Ok(())
 }
 
+/// Turn a panic into an error. What it said has already been printed.
+fn no_panic(work: impl FnOnce() -> Result<()> + UnwindSafe) -> Result<()> {
+    catch_unwind(work).unwrap_or_else(|_| bail!("panicked (see above)"))
+}
+
 /// Announce these interfaces now, and then every INTERVAL for as long as the runtime lasts
 pub fn start(runtime: &Handle, netdevs: &[String]) {
     let mut announcer = Announcer::new(netdevs);
@@ -94,7 +100,8 @@ impl Announcer {
 
     fn announce(&mut self) {
         for (netdev, failed) in &mut self.netdevs {
-            let result = announce(netdev);
+            // Nothing would restart us after a panic, so it is just another failure
+            let result = no_panic(|| announce(netdev));
             let failed_before = std::mem::replace(failed, result.is_err());
             match result {
                 Ok(()) if failed_before => info!("Announcing {netdev} to the switch works again"),
@@ -126,6 +133,12 @@ mod tests {
         ];
         assert_eq!(frame[..42], expected);
         assert_eq!(frame[42..], [0; 18]);
+    }
+
+    #[test]
+    fn panic_is_an_error() {
+        assert!(no_panic(|| panic!("on purpose")).is_err());
+        assert!(no_panic(|| Ok(())).is_ok());
     }
 
     #[test]

@@ -3,13 +3,14 @@
 //! The PVs are monitored all the time, so that the values are already in memory
 //! when the first packet of a run arrives.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use epicars::Client;
 use epicars::dbr::DbrValue;
 use tokio::runtime::Handle;
 use tokio::time::MissedTickBehavior;
+use tracing::error;
 
 use crate::pvs::{MetaPv, MetaPvOptions, RunMode};
 
@@ -193,32 +194,65 @@ impl Readings {
 
 /// Keeps the settings up to date
 #[derive(Clone)]
-pub struct SettingsMonitor(Arc<Mutex<Readings>>);
+pub struct SettingsMonitor {
+    readings: Arc<Mutex<Readings>>,
+    /// Why a PV is no longer monitored, if that ever happens
+    failure: Arc<OnceLock<String>>,
+}
+
+/// Run `watch`, which should never end, and note it in `failure` if it does
+async fn supervise(
+    name: String,
+    watch: impl Future<Output = ()> + Send + 'static,
+    failure: Arc<OnceLock<String>>,
+) {
+    let why = match tokio::spawn(watch).await {
+        Ok(()) => "the EPICS client has stopped".to_string(),
+        Err(e) if e.is_cancelled() => return, // we are exiting
+        Err(e) => e.to_string(),
+    };
+    let message = format!("no longer monitoring {name}: {why}");
+    error!("Settings: {message}. Stopping when no run is in progress");
+    let _ = failure.set(message); // the first one is enough
+}
 
 impl SettingsMonitor {
     /// Start monitoring, on `runtime`
     pub fn start(runtime: &Handle, client: Arc<Client>, pvs: &MetaPvOptions) -> Self {
-        let monitor = SettingsMonitor(Arc::new(Mutex::new(Readings {
+        let readings = Readings {
             num_images: Reading::new(pvs.name(MetaPv::NumCapture)),
             mode: Reading::new(pvs.name(MetaPv::RunMode)),
             pedestal_frames: Reading::new(pvs.name(MetaPv::PedestalFrames)),
             pedestal_loops: Reading::new(pvs.name(MetaPv::PedestalLoops)),
             wavelength: Reading::new(pvs.wavelength_pv.clone()),
-        })));
+        };
+        let monitor = SettingsMonitor {
+            readings: Arc::new(Mutex::new(readings)),
+            failure: Arc::default(),
+        };
         for i in 0..5 {
-            runtime.spawn(monitor.clone().watch(client.clone(), i));
+            let name = monitor.readings.lock().unwrap().all()[i].name.clone();
+            let watch = monitor.clone().watch(client.clone(), i);
+            runtime.spawn(supervise(name, watch, monitor.failure.clone()));
         }
         monitor
     }
 
     /// The settings as they are now. Never waits for the network.
     pub fn freeze(&self) -> Frozen {
-        self.0.lock().unwrap().freeze(Instant::now())
+        let mut frozen = self.readings.lock().unwrap().freeze(Instant::now());
+        frozen.problems.extend(self.failure().map(str::to_string));
+        frozen
+    }
+
+    /// Why the settings can no longer be trusted. Once set, this never recovers.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.get().map(String::as_str)
     }
 
     /// PVs that changed just after `start`, and so perhaps too late
     pub fn changed_just_after(&self, start: Instant) -> Vec<String> {
-        let mut readings = self.0.lock().unwrap();
+        let mut readings = self.readings.lock().unwrap();
         let mut late = Vec::new();
         for r in readings.all() {
             if let Some(t) = r
@@ -237,9 +271,9 @@ impl SettingsMonitor {
     }
 
     async fn watch(self, client: Arc<Client>, which: usize) {
-        let name = self.0.lock().unwrap().all()[which].name.clone();
+        let name = self.readings.lock().unwrap().all()[which].name.clone();
         let update = |value: Result<f64, String>| {
-            self.0.lock().unwrap().all()[which].update(value, Instant::now());
+            self.readings.lock().unwrap().all()[which].update(value, Instant::now());
         };
         let mut watcher = client.watch::<DbrValue>(&name);
         let mut check = tokio::time::interval(CHECK_INTERVAL);
@@ -285,6 +319,19 @@ mod tests {
             reading.update(Ok(v), now);
         }
         r
+    }
+
+    #[tokio::test]
+    async fn a_watcher_that_ends_is_a_failure() {
+        let failure = Arc::<OnceLock<String>>::default();
+        supervise("A".into(), async { panic!("on purpose") }, failure.clone()).await;
+        let message = failure.get().unwrap();
+        assert!(message.contains("monitoring A"), "{message}");
+        assert!(message.contains("on purpose"), "{message}");
+
+        let failure = Arc::<OnceLock<String>>::default();
+        supervise("B".into(), async {}, failure.clone()).await;
+        assert!(failure.get().unwrap().contains("client has stopped"));
     }
 
     #[test]

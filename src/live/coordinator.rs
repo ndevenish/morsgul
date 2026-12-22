@@ -133,7 +133,7 @@ impl Coordinator {
             match events.recv_timeout(Duration::from_millis(50)) {
                 Ok(Event::Failed { stream, error }) => {
                     error!("Stream {stream} failed: {error}");
-                    failure.get_or_insert(stream);
+                    failure.get_or_insert(format!("stream {stream} failed"));
                     // Carrying on without a stream would lose data quietly
                     stop.store(true, Relaxed);
                 }
@@ -143,10 +143,19 @@ impl Coordinator {
             }
             self.finish_runs(false);
             self.show_progress();
+            // Runs in progress already have their settings, but later ones could get old
+            // values
+            if self.records.is_empty()
+                && failure.is_none()
+                && let Some(why) = self.settings.failure()
+            {
+                failure = Some(why.to_string());
+                stop.store(true, Relaxed);
+            }
         }
         self.finish_runs(true);
         match failure {
-            Some(stream) => bail!("stopped because stream {stream} failed"),
+            Some(why) => bail!("stopped: {why}"),
             None => Ok(()),
         }
     }
