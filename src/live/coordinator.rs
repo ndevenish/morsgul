@@ -106,6 +106,8 @@ pub struct Coordinator {
     /// By run id
     records: BTreeMap<u32, Record>,
     last_progress: Instant,
+    /// The last progress shown: which run, and how many images
+    shown: Option<(u32, u64)>,
 }
 
 impl Coordinator {
@@ -130,6 +132,7 @@ impl Coordinator {
             nics: netdevs.iter().map(|n| DropCounter::new(n)).collect(),
             records: BTreeMap::new(),
             last_progress: Instant::now(),
+            shown: None,
         }
     }
 
@@ -220,11 +223,19 @@ impl Coordinator {
         };
         let images = |p: &Arc<Progress>| p.images.load(Relaxed);
         let most = self.progress.iter().map(images).max().unwrap_or(0);
-        let expected = match record.run.settings.num_images {
+        let run = record.run.clone();
+        if self.shown != Some((run.id, most)) {
+            self.show_images(&run, most);
+        }
+    }
+
+    fn show_images(&mut self, run: &Run, images: u64) {
+        let expected = match run.settings.num_images {
             0 => "?".to_string(),
             n => n.to_string(),
         };
-        info!("Run {}: {most}/{expected} images", record.run.id);
+        info!("Run {}: {images}/{expected} images", run.id);
+        self.shown = Some((run.id, images));
     }
 
     fn report(&mut self, record: Record) {
@@ -235,6 +246,11 @@ impl Coordinator {
             ..
         } = record;
         received.sort_by_key(|r| r.stream);
+        // Do not leave the progress of a run unfinished
+        let most = received.iter().map(|r| r.stats.images).max().unwrap_or(0);
+        if self.shown.is_some_and(|(id, n)| id == run.id && n != most) {
+            self.show_images(&run, most);
+        }
         let mut status = Status {
             errors: self.settings.changed_just_after(run.started),
             ..Default::default()
