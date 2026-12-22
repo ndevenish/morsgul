@@ -174,6 +174,8 @@ impl Coordinator {
         };
         let record = self.records.entry(run.id).or_insert_with(|| {
             announce(run);
+            // A short run would only show how far it had got at the start
+            self.last_progress = Instant::now();
             Record {
                 run: run.clone(),
                 joined: 0,
