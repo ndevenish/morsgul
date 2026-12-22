@@ -272,11 +272,15 @@ no harm **provided their slots are zeroed** (see step 2).
    finished with the frame. `end_acquisition` lets the frame counter restart.
    - All GPU work on a frame must be on the assembler's CUDA stream: that ordering is what
      makes one scratch buffer enough.
-   - Tested against the CPU assembler (`rxverbs/tests/gpu_assembly.rs`, no NIC needed) and
+   - Tested against the CPU assembler (`rxverbs/tests/gpu_assembly.rs` and
+     `gpu_slots_held.rs`, no NIC needed) and
      on the NIC (`rx-probe --cuda`): same result as the software model for a lossy,
      reordered stream with every byte checked; 9 streams at 76 Gb/s with 12% of frames
      incomplete, nothing lost in the receiver; 199.6 Gb/s over two ports with no loss. No
      correction kernel was running in these.
+   - Loading a CUDA module waits for all GPU work in the process, and blocks other threads'
+     CUDA calls while it does. In step 3, load every module (so create every `GpuAssembler`)
+     before any stream starts receiving, and avoid blocking CUDA calls during a run.
    - Not handled: packets still arriving from the last run after `end_acquisition`, and a
      frame counter that restarts without it being called (every packet would be counted as
      late). Step 3 decides when a run has ended, so it must cover both.

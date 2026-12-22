@@ -83,6 +83,9 @@ pub struct GpuAssembler<R: DeviceRing> {
 }
 
 impl<R: DeviceRing> GpuAssembler<R> {
+    /// Loads a CUDA module, which waits for all GPU work in the process and holds
+    /// up other threads' CUDA calls. So create every assembler before receiving
+    /// starts on any of them.
     pub fn new(ring: R, stream: Arc<CudaStream>) -> io::Result<Self> {
         assert!(ring.slots() < MISSING as usize);
         if GATHER_PTX.is_empty() {
