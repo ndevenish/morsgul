@@ -29,7 +29,7 @@ use anyhow::{Context, Result, ensure};
 use bytemuck::bytes_of;
 use clap::Parser;
 use morgul_gpu::pedestals::expected_mode;
-use morsgul::utils::{DelugeTrigger, check_raw_permission, raw_socket};
+use morsgul::utils::{DelugeTrigger, check_raw_permission, raw_socket_on};
 use pnet::datalink::{self, MacAddr};
 use rxring::SlsDetectorHeader;
 use rxring::header::{
@@ -193,22 +193,7 @@ struct RawSender(OwnedFd);
 
 impl RawSender {
     fn new(interface_index: u32) -> io::Result<Self> {
-        let sender = RawSender(raw_socket()?);
-        // SAFETY: sockaddr_ll is plain data, for which all-zero is valid
-        let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
-        addr.sll_family = libc::AF_PACKET as u16;
-        addr.sll_ifindex = interface_index as i32;
-        // SAFETY: `addr` outlives the call, and the length is its own size
-        let rc = unsafe {
-            libc::bind(
-                sender.0.as_raw_fd(),
-                (&raw const addr).cast(),
-                size_of_val(&addr) as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let sender = RawSender(raw_socket_on(interface_index)?);
         // Hand packets straight to the driver, skipping traffic control
         sender.set_option(libc::SOL_PACKET, libc::PACKET_QDISC_BYPASS, 1)?;
         let buffer = 64 * 1024 * 1024;

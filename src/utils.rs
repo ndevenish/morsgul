@@ -7,7 +7,7 @@ use tracing::{debug, info};
 
 use std::io;
 use std::net::Ipv4Addr;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use anyhow::{Context, Result, bail};
 
@@ -249,6 +249,27 @@ pub fn raw_socket() -> io::Result<OwnedFd> {
             return Err(io::Error::last_os_error());
         }
         Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
+
+/// A raw packet socket that sends whole Ethernet frames out of one interface
+pub fn raw_socket_on(interface_index: u32) -> io::Result<OwnedFd> {
+    let socket = raw_socket()?;
+    // SAFETY: sockaddr_ll is plain data, for which all-zero is valid
+    let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    addr.sll_family = libc::AF_PACKET as u16;
+    addr.sll_ifindex = interface_index as i32;
+    // SAFETY: `addr` outlives the call, and the length is its own size
+    let rc = unsafe {
+        libc::bind(
+            socket.as_raw_fd(),
+            (&raw const addr).cast(),
+            size_of_val(&addr) as libc::socklen_t,
+        )
+    };
+    match rc {
+        0 => Ok(socket),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 

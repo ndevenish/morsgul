@@ -123,7 +123,8 @@ coordinator loop. The socket code, packet loop and image buffers go.
 `deluge` is a port of `../rxproto/tools/tx_probe.cpp`, which stays in rxproto as the C++
 reference. `--pedestal F,L` sends a pedestal run and `--signal ADU` images to correct with it;
 `--silent`, `--broken`, `--lose-image` and `--no-gain-flags` make them go wrong. Packets are
-built by `rxring::packet`. Announce the receiving MACs first (see `../rxproto/README.md`).
+built by `rxring::packet`. `morgul-live` announces the receiving
+MACs to the switch. For other receivers, do it first (see `../rxproto/README.md`).
 
 ```
 deluge --link ens3f1np1,a0:88:c2:cd:40:de,192.168.1.201 -t 40000 --frames 20000 --first-core 40
@@ -428,5 +429,7 @@ both were fixed on 2026-12-22. Do not mix pedestals and data from before and aft
 - Does the detector's frame counter restart each run?
 - Which IOC serves the new PVs (names agreed for now, see "Run settings"). Is
   `BL24I-JUNGFRAU:LIVE:` right for the status PVs?
-- Switch MAC learning: static entries, or periodic announcements by the receiver.
-  Blocked on switch access; see `../rxproto/PLAN.md`.
+- Static MAC entries on the switch, which is blocked on access to it (`../rxproto/PLAN.md`).
+  `morgul-live` announces its interfaces when it starts and every 10 s, so that the switch
+  does not flood the detector's packets to other ports. Static entries would also cover the
+  time when it is not running.
