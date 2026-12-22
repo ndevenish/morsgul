@@ -28,7 +28,7 @@ use nix::unistd::Pid;
 use rxverbs::RdmaConfig;
 use rxverbs::cuda::cudarc::driver::CudaContext;
 use time::macros::format_description;
-use tracing::{error, info, level_filters::LevelFilter, warn};
+use tracing::{error, info, level_filters::LevelFilter};
 use tracing_subscriber::fmt::time::LocalTime;
 
 #[derive(Parser, Debug)]
@@ -357,13 +357,7 @@ fn main() -> Result<()> {
             args.zmq_port as usize + streams - 1,
         );
         // Not fatal: the IOC may start later
-        let settings = settings.clone();
-        runtime.spawn(async move {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            for problem in settings.freeze().problems {
-                warn!("Not ready for a run yet: {problem}");
-            }
-        });
+        runtime.spawn(settings.clone().report_readiness());
     }
 
     runtime.spawn({

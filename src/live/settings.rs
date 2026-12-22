@@ -10,7 +10,7 @@ use epicars::Client;
 use epicars::dbr::DbrValue;
 use tokio::runtime::Handle;
 use tokio::time::MissedTickBehavior;
-use tracing::error;
+use tracing::{error, info, warn};
 
 use crate::pvs::{MetaPv, MetaPvOptions, RunMode};
 
@@ -109,6 +109,35 @@ impl Readings {
     }
 
     fn freeze(&self, now: Instant) -> Frozen {
+        let (settings, mut problems) = self.settings(now);
+        for r in self.used(settings.mode) {
+            if let Some(age) = r.changes.last().map(|t| now - *t)
+                && let Some(Ok(value)) = &r.value
+                && age < TOO_CLOSE
+            {
+                problems.push(format!(
+                    "{} changed to {value} only {} ms before the first packet",
+                    r.name,
+                    age.as_millis()
+                ));
+            }
+        }
+        Frozen { settings, problems }
+    }
+
+    /// The ones that matter to a run in this mode
+    fn used(&self, mode: RunMode) -> Vec<&Reading> {
+        let mut used = vec![&self.num_images, &self.mode];
+        match mode {
+            RunMode::Normal => used.push(&self.wavelength),
+            RunMode::Raw => (),
+            RunMode::Pedestal => used.extend([&self.pedestal_frames, &self.pedestal_loops]),
+        }
+        used
+    }
+
+    /// The settings, and what is wrong with them apart from when they changed
+    fn settings(&self, now: Instant) -> (RunSettings, Vec<String>) {
         let mut problems = Vec::new();
         let mut read = |r: &Reading| -> Option<f64> {
             let value = match &r.value {
@@ -129,15 +158,6 @@ impl Readings {
                     "{} has not been readable for {:.0} s: using its last value, {value}",
                     r.name,
                     age.as_secs_f32()
-                ));
-            }
-            if let Some(age) = r.changes.last().map(|t| now - *t)
-                && age < TOO_CLOSE
-            {
-                problems.push(format!(
-                    "{} changed to {value} only {} ms before the first packet",
-                    r.name,
-                    age.as_millis()
                 ));
             }
             Some(value)
@@ -179,16 +199,30 @@ impl Readings {
                 RunMode::Raw
             }
         };
-        Frozen {
-            settings: RunSettings {
-                num_images,
-                mode,
-                pedestal_frames,
-                pedestal_loops,
-                wavelength,
-            },
-            problems,
-        }
+        let settings = RunSettings {
+            num_images,
+            mode,
+            pedestal_frames,
+            pedestal_loops,
+            wavelength,
+        };
+        (settings, problems)
+    }
+}
+
+/// Decides when to say whether we are ready for a run
+#[derive(Default)]
+struct Readiness {
+    last: Option<usize>,
+    reported: Option<usize>,
+}
+
+impl Readiness {
+    /// Is this number of problems news? Only once it has lasted for two checks, as a
+    /// script may be part way through setting the PVs.
+    fn is_news(&mut self, problems: usize) -> bool {
+        let settled = self.last.replace(problems) == Some(problems);
+        settled && self.reported.replace(problems) != Some(problems)
     }
 }
 
@@ -248,6 +282,25 @@ impl SettingsMonitor {
     /// Why the settings can no longer be trusted. Once set, this never recovers.
     pub fn failure(&self) -> Option<&str> {
         self.failure.get().map(String::as_str)
+    }
+
+    /// Log whether the settings are ready for a run, whenever that changes
+    pub async fn report_readiness(self) {
+        let mut readiness = Readiness::default();
+        // The PVs need a moment to connect
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        loop {
+            let (_, problems) = self.readings.lock().unwrap().settings(Instant::now());
+            if readiness.is_news(problems.len()) {
+                if problems.is_empty() {
+                    info!("Settings are ready for a run");
+                }
+                for problem in problems {
+                    warn!("Not ready for a run: {problem}");
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 
     /// PVs that changed just after `start`, and so perhaps too late
@@ -349,6 +402,26 @@ mod tests {
                 wavelength: Some(0.6)
             }
         );
+    }
+
+    #[test]
+    fn readiness_is_reported_when_it_settles() {
+        let mut r = Readiness::default();
+        let news: Vec<bool> = [2, 2, 2, 0, 0, 0, 1, 0, 0, 1, 1]
+            .into_iter()
+            .map(|problems| r.is_news(problems))
+            .collect();
+        let expected = [0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1].map(|n| n == 1);
+        assert_eq!(news, expected);
+    }
+
+    #[test]
+    fn a_recent_change_does_not_affect_readiness() {
+        let t = Instant::now();
+        let mut r = readings(t, [100.0, 1.0, 0.0, 0.0, 0.6]);
+        r.num_images.update(Ok(200.0), t);
+        assert_eq!(r.settings(t).1, Vec::<String>::new());
+        assert_eq!(r.freeze(t).problems.len(), 1);
     }
 
     #[test]
