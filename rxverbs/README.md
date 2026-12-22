@@ -116,7 +116,7 @@ this mlx5 setup.
 
 ## Hardware results (2026-12-21)
 
-Senders are the C++ `tx_probe` (`../rxproto/build/tx_probe`); MACs announced
+(`deluge`, in this repository, is now an equivalent sender.) Senders are the C++ `tx_probe` (`../rxproto/build/tx_probe`); MACs announced
 with `../rxproto/tools/announce_mac.py` first. `rx-probe` needs root or `CAP_NET_RAW` (see "Running without root").
 
 - **Correctness**: seeded lossy, reordered streams (`tx_probe --seed 7 --drop

@@ -107,19 +107,25 @@ morsgul/
   src/bin/morgul-live.rs     rewritten: arguments and startup only
   src/bin/morgul-writer.rs   kept, with bug fixes
   src/bin/fauxdin-meta.rs    kept; new PVs added for testing
-  src/bin/deluge.rs          kept; takes over the job of rxproto's tx_probe
+  src/bin/deluge.rs          rewritten as a port of rxproto's tx_probe
   src/bin/deluge-trigger.rs  kept; the trigger gains a run mode
 ```
 
 What stays from today's 1,800 or so lines (without epicars): everything except
-`morgul-live.rs`, which is about a quarter. From that file, keep the ideas of core
+`morgul-live.rs`, which is about a quarter, and `deluge.rs`. From that file, keep the ideas of core
 pinning, thread priority, the `Starting`/`ImageReceived`/`Ended` events and the
 coordinator loop. The socket code, packet loop and image buffers go.
 
 ### Test sender
 
-`deluge` becomes the only sender we need, by porting `../rxproto/tools/tx_probe.cpp` into
-it. `tx_probe` stays in rxproto as the C++ reference.
+`deluge` is a port of `../rxproto/tools/tx_probe.cpp`, which stays in rxproto as the C++
+reference. Everything here is done except pedestal mode, which is part of step 4. Packets are
+built by `rxring::packet`. Announce the receiving MACs first (see `../rxproto/README.md`).
+
+```
+deluge --link ens3f1np1,a0:88:c2:cd:40:de,192.168.1.201 -t 40000 --frames 20000 --first-core 40
+rx-probe --netdev ens3f0np0 --port 40000 --streams 9 --first-core 8 --static-payload --verify-every 200
+```
 
 - **Send whole Ethernet frames** (`AF_PACKET`, `sendmmsg`), as `tx_probe` does. Ordinary UDP
   between two addresses on this host goes through loopback and never reaches the NIC, so
@@ -251,12 +257,12 @@ no harm **provided their slots are zeroed** (see step 2).
 
 ## Steps
 
-1. **Workspace.** Bring in `rxring` and `rxverbs` with their tests. Commit the epicars
-   submodule pointer (the checkout is 8 commits ahead of the pinned one). Drop the
-   unused `cuda_std` and `strfmt`.
-   Port `tx_probe` into `deluge` (see "Test sender"); its pedestal mode can wait for step 4.
-   *Done when* a fresh clone builds, the tests pass, and `rx-probe` gives the same summary
-   for `deluge` as for `tx_probe`, at line rate and with loss and reordering.
+1. **Workspace. Done 2026-12-22.** `rxring` and `rxverbs` merged with their history, one
+   `SlsDetectorHeader`, unused dependencies dropped, `tx_probe` ported into `deluge`.
+   Against `tx_probe`: same bytes on the wire (apart from the exposure time, which `deluge`
+   sets), same `rx-probe` summary with loss and reordering (and the same as the software
+   model), and the same line rate. 199.6 Gb/s over two ports with no loss.
+   Plain cargo commands and the pre-commit hooks now cover all three crates.
 2. **Assembler on GPU memory.** Today it cannot drive a GPU ring: `contiguous()` returns
    `None`, so every frame goes to the CPU repair path, which panics. Make it output slot
    positions, a packet mask and the frame's `daq_info`. In-order frames are used in place; others, including
@@ -283,31 +289,24 @@ The writer bugs below can be fixed at any point, but before step 5.
 
 `src/bin/morgul-writer.rs`:
 
-- Line 104: module index is `det_shape.0 * row + column`; the Python writer uses
+- Line 105: module index is `det_shape.0 * row + column`; the Python writer uses
   `detshape[1] * column + row`. For the 9M that is `3*row + column` against
   `12*column + row`, so files get different module numbers. Match Python.
-- Lines 576-582, 654: if one stream gets no data, the others wait at the barrier
+- Lines 583-589, 661: if one stream gets no data, the others wait at the barrier
   forever.
-- Line 181: `set_received_frames` stores to `frames` (the expected count) instead of
-  `received_frames`. Not called yet.
-- Lines 394, 408: `frames_seen` is zeroed before the "Collection complete" message, so
+- The `Ready`, `NumCaptured` and `Subfolder` PVs are served but nothing uses them.
+- Lines 401, 415: `frames_seen` is zeroed before the "Collection complete" message, so
   it always reports 0 frames.
 
 `src/bin/morgul-live.rs` (to be rewritten; listed so they are not carried over):
 
-- 262-288: `previous_image` never receives packets, so one packet swapped across a
+- 264-290: `previous_image` never receives packets, so one packet swapped across a
   frame boundary splits two frames into about four.
-- 205-212: the kernel's drop count is cumulative, so after one overflow every later
+- 207-214: the kernel's drop count is cumulative, so after one overflow every later
   packet prints a message.
-- 244-259: a malformed packet panics the stream's thread, and nothing notices.
-- 167, 241: the header is read from a buffer that is not guaranteed to be aligned.
-- 175: the acquisition number is read before the coordinator increments it.
-
-`src/bin/deluge.rs`:
-
-- Line 44: the header is all zeroes apart from the frame and packet numbers, so its detector
-  type and version are invalid. `morgul-live` panics on it and `rxring` rejects it.
-- Lines 118, 122-123: it starts 4 streams per interface; the receiver expects 9.
+- 246-261: a malformed packet panics the stream's thread, and nothing notices.
+- 169, 243: the header is read from a buffer that is not guaranteed to be aligned.
+- 177: the acquisition number is read before the coordinator increments it.
 
 ## Open questions
 
