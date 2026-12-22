@@ -438,9 +438,18 @@ no harm **provided their slots are zeroed** (see step 2).
    - **First corrected images from the 9M, 2026-12-22.** 1000 dark images at 1 ms, 36 streams, all
      there and all corrected: 99.98% of pixels are zero. Of 9.4 million pixels, 1060 are not zero in
      more than half of the images and 5335 in more than 5%; the rest, 0.0015% of the time.
-     Negative values are cut to zero, so this does not show noise or drift: that needs raw images.
-   - 1835 pixels have no gain 0 pedestal, 1113 of them in or near one corner of M578 half 1. They come
-     out as 0, like a real pixel without counts, so they need to be in the mask.
+     Negative values are cut to zero, so this does not show noise or drift.
+   - **1000 raw dark images, 35 s later.** Corrected separately in numpy, they have the same number
+     of pixels above zero, module by module. Noise is about 0.6 keV (24 ADU; 12.4 keV is 510).
+   - 1835 pixels have no gain 0 pedestal, 1113 of them in M578 half 1. They come out as 0, like a
+     real pixel without counts, unless they are in another gain. They need to be in the mask.
+   - **Not understood:** in parts of some half modules, mostly M595, M594 and M642, gain 0 is 75 or
+     150 ADU (0.15 or 0.3 of a 12.4 keV photon) below the pedestals, steadily for the whole run.
+     8% of all pixels are more than 60 ADU low.
+   - Both halves of M578 start each run about 85 ADU high and take 100 images to settle. In every
+     stream looked at, the very first image is about 100 ADU low.
+   - Gain 0 pedestals fall by about 300 to 900 ADU from 1 ms to 0.5 ms, most where they were high:
+     leakage current, or light getting in.
    - The detector numbers its modules along each row. We had assumed down each column, but
      only in checks and in the test sender. The receiver now takes the position of each stream
      from the headers, and reports an error if it changes or two streams have the same one.
